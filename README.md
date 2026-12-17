@@ -1,26 +1,32 @@
 # Photo Hub
 
-A local, in-browser tool to answer three questions about family photos spread over several Google accounts:
+A professional, local-first portal for family photos spread across several Google accounts. It answers:
 
-1. **Which year and occasion** is in which account?
-2. **How much space is left** in each account?
-3. **Which photos are duplicated**, within and across accounts?
+- **Which year and occasion** is in which account?
+- **How much space is left** in each account, and when did you last sign in?
+- **What is duplicated** – exactly or visually – within and across accounts?
 
-Nothing is uploaded: the page reads your files locally and stores only an index (names, dates, sizes, hashes) in your browser.
+Everything runs in your browser. Photos are never uploaded; only a small index (names, dates, sizes, hashes) is kept in IndexedDB.
 
-## Why Takeout and not Google login?
-Since March 2025 the Google Photos API only exposes photos an app uploaded itself, so existing libraries can't be listed by login. Use [Google Takeout](https://takeout.google.com) (Google Photos) per account instead.
+## Run
+Open `index.html` in Chrome or Edge. No build, no server.
 
-## Use
-1. For each Google account, export Google Photos via Takeout and unzip it.
-2. Open `index.html` in Chrome or Edge (no server or install needed).
-3. Add each account, type its storage (Google gives no way to read it without login), click **Scan folder** and pick the unzipped folder.
-4. Browse **Storage**, **Year × Occasion** and **Duplicates**; export CSVs.
+## Why Takeout instead of Google login
+Since March 2025 the Google Photos API only exposes photos an app uploaded itself, so existing libraries can't be listed by logging in. Google also gives other sites no way to read storage quota or last sign-in. So: export each account with [Google Takeout](https://takeout.google.com) (Google Photos) and type quota / last sign-in into the Accounts page.
 
-## Notes
-- Occasion = Takeout album name; "Photos from YYYY" folders count as no album.
-- Dates: Takeout JSON `photoTakenTime`, else date in file name, else file modified time.
-- Duplicates are exact matches (SHA-256 of content; very large videos use head/middle/tail sampling). The suggested "keep" copy is the one in a named album, else in the account with most free space.
+## Features
+| Area | What it does |
+|---|---|
+| **Overview dashboard** | KPIs; one card per account with free space, photos, videos, date range, albums, last sign-in, reclaimable space; yearly stacked chart; alerts (almost full, inactive > 18 months, cross-account duplicates) |
+| **Scan** | Unzipped Takeout folders **or** `.zip` files read directly in the browser (incl. zip64); dates from JSON sidecars → filename → file time |
+| **Year × Occasion** | Counts per year per account with album names |
+| **Duplicates** | Exact (SHA-256) and similar (perceptual dHash) groups with a suggested keeper |
+| **People** *(experimental)* | Optional face grouping via face-api.js (models downloaded from a CDN once) |
+| **Consolidate** | Choose a target account; get what's missing, fit check against free space, a Python copy script building `Consolidated/Year/Occasion/`, plan CSV and "safe to delete" CSV |
+| **Export** | CSV index/duplicates, JSON backup & restore |
 
-## Ideas for later
-Near-duplicate detection, face grouping, consolidation export, Takeout .zip reading.
+## Limits
+- Similar-photo matching covers JPEG/PNG/WebP/GIF/BMP; videos and HEIC are exact-match only.
+- Face grouping needs internet for the first model download and has not been validated on real family photos.
+- Last sign-in and storage figures are manual entries.
+- Very large libraries may take a while to hash; use Cancel to stop a scan safely.

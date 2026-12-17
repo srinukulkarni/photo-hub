@@ -1,0 +1,503 @@
+"use strict";
+/* Photo Hub – everything runs locally in the browser. */
+
+/* ============ helpers ============ */
+const $ = (s, r = document) => r.querySelector(s);
+const esc = s => String(s ?? "").replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+const COLORS = ["#4f46e5", "#0ea5e9", "#10b981", "#f59e0b", "#ef4444", "#8b5cf6", "#ec4899", "#14b8a6", "#84cc16", "#f97316"];
+const MEDIA = /\.(jpe?g|png|gif|heic|heif|webp|bmp|tiff?|dng|raw|arw|cr2|nef|mp4|mov|m4v|avi|3gp|mkv|webm|mpe?g|mts)$/i;
+const VIDEO = /\.(mp4|mov|m4v|avi|3gp|mkv|webm|mpe?g|mts)$/i;
+const DECODABLE = /\.(jpe?g|png|webp|gif|bmp)$/i;
+const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+const fmtBytes = b => { if (b < 1024) return b + " B"; const u = ["KB", "MB", "GB", "TB"]; let i = -1; do { b /= 1024; i++; } while (b >= 1024 && i < 3); return b.toFixed(b < 10 ? 2 : 1) + " " + u[i]; };
+const fmtMon = t => { const d = new Date(t); return MONTHS[d.getMonth()] + " " + d.getFullYear(); };
+const fmtDay = t => new Date(t).toISOString().slice(0, 10);
+const num = n => n.toLocaleString();
+const dirOf = p => { const i = p.lastIndexOf("/"); return i < 0 ? "" : p.slice(0, i); };
+const baseOf = p => p.slice(p.lastIndexOf("/") + 1);
+const color = i => COLORS[i % COLORS.length];
+function toast(msg) { const t = $("#toast"); t.textContent = msg; t.classList.add("show"); clearTimeout(toast._t); toast._t = setTimeout(() => t.classList.remove("show"), 3500); }
+
+/* ============ persistence (IndexedDB) ============ */
+const DB = {
+  _db: null,
+  open() { return this._db ||= new Promise((res, rej) => { const r = indexedDB.open("photohub", 1); r.onupgradeneeded = () => r.result.createObjectStore("kv"); r.onsuccess = () => res(r.result); r.onerror = () => rej(r.error); }); },
+  async get(k) { const db = await this.open(); return new Promise((res, rej) => { const q = db.transaction("kv").objectStore("kv").get(k); q.onsuccess = () => res(q.result); q.onerror = () => rej(q.error); }); },
+  async set(k, v) { const db = await this.open(); return new Promise((res, rej) => { const t = db.transaction("kv", "readwrite"); t.objectStore("kv").put(v, k); t.oncomplete = res; t.onerror = () => rej(t.error); }); }
+};
+let state = { accounts: [], people: {}, opts: { similar: true, faces: false, add: false } };
+let saveT;
+const save = () => { clearTimeout(saveT); saveT = setTimeout(() => DB.set("state", state).catch(e => toast("Could not save: " + e)), 250); };
+const saveNow = () => { clearTimeout(saveT); return DB.set("state", state); };
+async function init() {
+  try { const s = await DB.get("state"); if (s) state = Object.assign(state, s); else migrateV1(); } catch (e) { toast("Saved data unavailable: " + e); }
+  state.opts ||= { similar: true, faces: false, add: false }; state.people ||= {};
+  buildNav(); go("overview");
+}
+function migrateV1() { // first prototype stored its index in localStorage
+  try { const o = JSON.parse(localStorage.getItem("photohub.v1")); if (o && o.accounts) state.accounts = o.accounts.map(a => ({ lastLogin: "", email: "", ...a, files: a.files.map(f => ({ k: VIDEO.test(f.n) ? "v" : "p", p: f.n, ph: "", ...f })) })); } catch (e) { }
+}
+
+/* ============ derived data ============ */
+let _dc = null;
+const sig = () => state.accounts.map(a => a.id + ":" + a.files.length + ":" + (a.usedGB) + ":" + (a.totalGB)).join("|");
+function derived() {
+  const key = sig() + "|" + state.opts.similar;
+  if (_dc && _dc.key === key) return _dc;
+  const exact = new Map();
+  for (const a of state.accounts) a.files.forEach((f, i) => { if (f.h.startsWith("err-")) return; let g = exact.get(f.h); if (!g) exact.set(f.h, g = []); g.push({ acc: a, f, i }); });
+  const free = a => a.totalGB - a.usedGB;
+  const groups = [...exact.values()].filter(g => g.length > 1).map(g => g.sort((x, y) => (!!y.f.o - !!x.f.o) || (free(y.acc) - free(x.acc)))).sort((a, b) => b[0].f.s * (b.length - 1) - a[0].f.s * (a.length - 1));
+  const perAcc = {}; let wasted = 0, cross = 0;
+  for (const g of groups) { for (const e of g.slice(1)) { perAcc[e.acc.id] = (perAcc[e.acc.id] || 0) + e.f.s; wasted += e.f.s; } if (new Set(g.map(e => e.acc.id)).size > 1) cross++; }
+  _dc = { key, exact, groups, perAcc, wasted, cross, similar: null };
+  return _dc;
+}
+function similarGroups() {
+  const d = derived(); if (d.similar) return d.similar;
+  const reps = []; // one representative per exact hash that has a perceptual hash
+  for (const g of d.exact.values()) { const e = g.find(x => x.f.ph); if (e) reps.push({ ...e, copies: g.length, big: BigInt("0x" + e.f.ph) }); }
+  const par = reps.map((_, i) => i); const find = x => { while (par[x] !== x) { par[x] = par[par[x]]; x = par[x]; } return x; };
+  const W = [11, 11, 11, 11, 10, 10], TH = 5, buckets = new Map();
+  const pop = v => { let c = 0; while (v) { v &= v - 1n; c++; } return c; };
+  reps.forEach((r, i) => { let sh = 0n; W.forEach((w, c) => { const key = c + ":" + ((r.big >> sh) & ((1n << BigInt(w)) - 1n)); sh += BigInt(w); let b = buckets.get(key); if (!b) buckets.set(key, b = []); b.push(i); }); });
+  for (const b of buckets.values()) { if (b.length > 250) continue; for (let x = 0; x < b.length; x++) for (let y = x + 1; y < b.length; y++) if (pop(reps[b[x]].big ^ reps[b[y]].big) <= TH) par[find(b[x])] = find(b[y]); }
+  const m = new Map(); reps.forEach((r, i) => { const k = find(i); let g = m.get(k); if (!g) m.set(k, g = []); g.push(r); });
+  const groups = [...m.values()].filter(g => g.length > 1).map(g => g.sort((a, b) => b.f.s - a.f.s));
+  groups.sort((a, b) => b.slice(1).reduce((s, e) => s + e.f.s, 0) - a.slice(1).reduce((s, e) => s + e.f.s, 0));
+  d.similar = { groups, wasted: groups.reduce((s, g) => s + g.slice(1).reduce((t, e) => t + e.f.s, 0), 0) };
+  return d.similar;
+}
+function accStats(a) {
+  const f = a.files; let p = 0, v = 0, bytes = 0, min = Infinity, max = -Infinity;
+  for (const x of f) { x.k === "v" ? v++ : p++; bytes += x.s; if (x.t < min) min = x.t; if (x.t > max) max = x.t; }
+  const uniq = new Set(f.map(x => x.h)).size;
+  return { p, v, bytes, min, max, uniq, n: f.length };
+}
+function loginInfo(a) {
+  if (!a.lastLogin) return { cls: "mute", label: "Not set", days: null };
+  const days = Math.floor((Date.now() - new Date(a.lastLogin).getTime()) / 864e5);
+  if (days < 0) return { cls: "ok", label: "Today", days: 0 };
+  if (days <= 180) return { cls: "ok", label: days + " days ago", days };
+  if (days <= 540) return { cls: "warn", label: Math.round(days / 30) + " months ago", days };
+  return { cls: "bad", label: (days / 365).toFixed(1) + " years ago", days };
+}
+
+/* ============ navigation ============ */
+const ICONS = {
+  overview: '<path d="M3 3h7v9H3zM14 3h7v5h-7zM14 12h7v9h-7zM3 16h7v5H3z"/>',
+  accounts: '<circle cx="12" cy="8" r="4"/><path d="M4 21c0-4 4-6 8-6s8 2 8 6"/>',
+  timeline: '<path d="M4 6h16M4 12h10M4 18h13"/>',
+  duplicates: '<rect x="8" y="8" width="12" height="12" rx="2"/><path d="M4 16V6a2 2 0 012-2h10"/>',
+  people: '<circle cx="9" cy="8" r="3.5"/><circle cx="17" cy="9" r="2.5"/><path d="M2 20c0-3.5 3-5.5 7-5.5s7 2 7 5.5M16 14.5c3 0 6 1.5 6 4.5"/>',
+  consolidate: '<path d="M4 7l8-4 8 4-8 4zM4 12l8 4 8-4M4 17l8 4 8-4"/>',
+  data: '<ellipse cx="12" cy="5" rx="8" ry="3"/><path d="M4 5v14c0 1.7 3.6 3 8 3s8-1.3 8-3V5M4 12c0 1.7 3.6 3 8 3s8-1.3 8-3"/>'
+};
+const VIEWS = [["overview", "Overview"], ["accounts", "Accounts & scan"], ["timeline", "Year × Occasion"], ["duplicates", "Duplicates"], ["people", "People"], ["consolidate", "Consolidate"], ["data", "Export & reset"]];
+let view = "overview";
+function buildNav() {
+  $("#nav").innerHTML = VIEWS.map(([k, l]) => `<button data-v="${k}"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">${ICONS[k]}</svg>${l}${k === "accounts" ? '<span class="cnt" id="accCnt"></span>' : ""}</button>`).join("");
+  $("#nav").onclick = e => { const b = e.target.closest("button"); if (b) go(b.dataset.v); };
+  $("#addTop").onclick = () => { go("accounts"); setTimeout(() => $("#accName")?.focus(), 30); };
+}
+const TITLES = {
+  overview: ["Overview", "All your Google accounts at a glance"], accounts: ["Accounts & scan", "Add accounts, enter storage and scan Takeout exports"],
+  timeline: ["Year × Occasion", "What each account holds, by year and album"], duplicates: ["Duplicates", "Exact and visually similar copies across all accounts"],
+  people: ["People", "Group photos by the faces in them (experimental)"], consolidate: ["Consolidate", "Plan a single, organised, de-duplicated library"],
+  data: ["Export & reset", "Download your index or clear saved data"]
+};
+function go(v) {
+  view = v;
+  document.querySelectorAll("#nav button").forEach(b => b.classList.toggle("on", b.dataset.v === v));
+  $("#vt").textContent = TITLES[v][0]; $("#vs").textContent = TITLES[v][1];
+  const c = $("#accCnt"); if (c) c.textContent = state.accounts.length || "";
+  render();
+}
+function render() { ({ overview: rOverview, accounts: rAccounts, timeline: rTimeline, duplicates: rDuplicates, people: rPeople, consolidate: rConsolidate, data: rData })[view](); const c = $("#accCnt"); if (c) c.textContent = state.accounts.length || ""; }
+const emptyState = (msg) => `<div class="card empty"><svg width="44" height="44" viewBox="0 0 24 24" fill="none" stroke="var(--mute)" stroke-width="1.5"><rect x="3" y="5" width="18" height="14" rx="3"/><circle cx="12" cy="12" r="3.2"/></svg><h3>Nothing here yet</h3><p>${msg}</p><button class="btn" onclick="go('accounts')">Go to Accounts & scan</button></div>`;
+
+/* ============ Overview dashboard ============ */
+function rOverview() {
+  const el = $("#view"), A = state.accounts;
+  if (!A.length) { el.innerHTML = emptyState("Add your Google accounts and scan a Takeout export for each one to build your dashboard."); return; }
+  const d = derived(), st = A.map(accStats);
+  const tot = A.reduce((s, a) => s + a.totalGB, 0), used = A.reduce((s, a) => s + a.usedGB, 0);
+  const P = st.reduce((s, x) => s + x.p, 0), V = st.reduce((s, x) => s + x.v, 0);
+  const mins = st.filter(x => x.n).map(x => x.min), maxs = st.filter(x => x.n).map(x => x.max);
+  const range = mins.length ? fmtMon(Math.min(...mins)) + " – " + fmtMon(Math.max(...maxs)) : "–";
+  const sim = state.opts.similar ? similarGroups().wasted : 0;
+  // alerts
+  const al = [];
+  A.forEach(a => {
+    const pct = a.totalGB ? a.usedGB / a.totalGB * 100 : 0, li = loginInfo(a);
+    if (pct >= 95) al.push(["bad", `<b>${esc(a.name)}</b> is ${pct.toFixed(0)}% full – only ${(a.totalGB - a.usedGB).toFixed(1)} GB left.`]);
+    else if (pct >= 80) al.push(["warn", `<b>${esc(a.name)}</b> is ${pct.toFixed(0)}% full.`]);
+    if (li.days != null && li.days > 540) al.push(["bad", `<b>${esc(a.name)}</b> last signed in ${li.label}. Google may delete the content of accounts inactive for 2 years – sign in soon.`]);
+    else if (li.days == null) al.push(["info", `Set the last sign-in date for <b>${esc(a.name)}</b> in Accounts to track inactivity risk.`]);
+    if (!a.files.length) al.push(["info", `<b>${esc(a.name)}</b> has not been scanned yet.`]);
+  });
+  if (d.cross) al.push(["warn", `${num(d.cross)} ${d.cross === 1 ? "photo exists" : "photos exist"} in more than one account. Deleting extras frees ${fmtBytes(d.wasted)}.`]);
+  el.innerHTML = `
+  <div class="grid kpis">
+    <div class="kpi"><div class="l">Accounts</div><div class="v">${A.length}</div><div class="d">${A.filter(a => a.files.length).length} scanned</div></div>
+    <div class="kpi"><div class="l">Photos</div><div class="v">${num(P)}</div><div class="d">${num(V)} videos</div></div>
+    <div class="kpi"><div class="l">Free space</div><div class="v">${Math.max(0, tot - used).toFixed(1)} GB</div><div class="d">of ${tot} GB · ${used.toFixed(1)} GB used</div></div>
+    <div class="kpi"><div class="l">Date range</div><div class="v" style="font-size:18px;padding-top:6px">${range}</div><div class="d">${mins.length ? (new Date(Math.max(...maxs)).getFullYear() - new Date(Math.min(...mins)).getFullYear() + 1) + " years covered" : ""}</div></div>
+    <div class="kpi"><div class="l">Reclaimable</div><div class="v">${fmtBytes(d.wasted)}</div><div class="d">exact duplicates${sim ? " · +" + fmtBytes(sim) + " similar" : ""}</div></div>
+  </div>
+  ${al.length ? `<div>${al.slice(0, 8).map(([c, m]) => `<div class="alert ${c}"><span>${m}</span></div>`).join("")}</div>` : ""}
+  <div class="grid accs">${A.map((a, i) => accCard(a, st[i], i, d)).join("")}</div>
+  <div class="card" style="margin-top:16px"><h2>Photos & videos per year</h2><p class="sub">Stacked by account</p>${yearChart(A)}</div>`;
+}
+function accCard(a, s, i, d) {
+  const pct = a.totalGB ? Math.min(100, a.usedGB / a.totalGB * 100) : 0, cls = pct >= 95 ? "full" : pct >= 80 ? "hi" : "", li = loginInfo(a);
+  const occ = new Set(a.files.map(f => f.o).filter(Boolean)).size;
+  return `<div class="acc" style="--c:${color(i)}">
+   <div class="acc-h"><div class="acc-t"><div class="avatar">${esc(a.name[0] || "?").toUpperCase()}</div><div><b>${esc(a.name)}</b><small>${a.files.length ? "scanned " + new Date(a.scannedAt).toLocaleDateString() : "not scanned"}</small></div></div>
+     <span class="pill ${li.cls}" title="Last sign-in (entered manually)">${li.cls === "mute" ? "Login ?" : "Login " + li.label}</span></div>
+   <div class="meter ${cls}"><i style="width:${pct}%"></i></div>
+   <div class="mrow"><span>${a.usedGB} GB used of ${a.totalGB} GB</span><span><b>${Math.max(0, a.totalGB - a.usedGB).toFixed(1)} GB free</b></span></div>
+   <div class="stats"><div><span>Photos</span><b>${num(s.p)}</b></div><div><span>Videos</span><b>${num(s.v)}</b></div><div><span>Indexed size</span><b>${fmtBytes(s.bytes)}</b></div></div>
+   <div class="facts"><div>📅 <b>${s.n ? fmtMon(s.min) + " – " + fmtMon(s.max) : "–"}</b></div>
+     <div>🗂 ${occ} ${occ === 1 ? "album" : "albums"} · ${num(s.uniq)} unique files</div>
+     <div>♻️ ${fmtBytes(d.perAcc[a.id] || 0)} reclaimable from duplicates</div></div></div>`;
+}
+function yearChart(A) {
+  const cnt = new Map(); A.forEach((a, ai) => a.files.forEach(f => { let r = cnt.get(f.y); if (!r) cnt.set(f.y, r = A.map(() => 0)); r[ai]++; }));
+  if (!cnt.size) return '<p class="mute">Scan an account to see the chart.</p>';
+  const ys = [...cnt.keys()].sort((a, b) => a - b), full = []; for (let y = ys[0]; y <= ys[ys.length - 1]; y++) full.push(y);
+  const W = 900, H = 240, L = 44, B = 26, T = 8, bw = (W - L) / full.length, max = Math.max(...[...cnt.values()].map(r => r.reduce((s, x) => s + x, 0)));
+  const raw = Math.max(1, max) / 4, mag = Math.pow(10, Math.floor(Math.log10(raw))), step = [1, 2, 2.5, 5, 10].map(m => m * mag).find(v => v >= raw), top = step * 4;
+  let g = ""; for (let k = 0; k <= 4; k++) { const v = top * k / 4, y = H - B - (H - B - T) * k / 4; g += `<line class="grid" x1="${L}" x2="${W}" y1="${y}" y2="${y}"/><text x="${L - 6}" y="${y + 4}" text-anchor="end">${num(Math.round(v))}</text>`; }
+  let bars = "";
+  full.forEach((y, xi) => { const r = cnt.get(y) || A.map(() => 0); let yy = H - B; r.forEach((c, ai) => { const h = c / top * (H - B - T); if (h <= 0) return; yy -= h; bars += `<rect x="${L + xi * bw + bw * .15}" y="${yy}" width="${bw * .7}" height="${h}" rx="2" fill="${color(ai)}"><title>${y} · ${esc(A[ai].name)}: ${num(c)}</title></rect>`; });
+    if (full.length < 26 || xi % 2 === 0) bars += `<text x="${L + xi * bw + bw / 2}" y="${H - 8}" text-anchor="middle">${y}</text>`; });
+  return `<svg class="chart" viewBox="0 0 ${W} ${H}" width="100%" role="img" aria-label="Files per year">${g}${bars}</svg><div class="legend">${A.map((a, i) => `<span><i style="background:${color(i)}"></i>${esc(a.name)}</span>`).join("")}</div>`;
+}
+
+/* ============ Accounts & scan ============ */
+let job = null, pickFor = null;
+function rAccounts() {
+  const el = $("#view"), A = state.accounts;
+  el.innerHTML = `
+  <div id="jobbox">${jobHtml()}</div>
+  <div class="card"><h2>Add a Google account</h2><p class="sub">Use any label you recognise – an email address works well.</p>
+    <div class="row"><input type="text" id="accName" placeholder="name@gmail.com" size="32"><button class="btn" id="addAcc">Add account</button></div></div>
+  <div class="card"><h2>Scan options</h2>
+    <div class="row" style="gap:22px">
+      <label><input type="checkbox" id="oSim" ${state.opts.similar ? "checked" : ""}> Find visually similar photos (slower)</label>
+      <label><input type="checkbox" id="oFace" ${state.opts.faces ? "checked" : ""}> Detect faces (experimental – downloads ~7 MB of models)</label>
+      <label><input type="checkbox" id="oAdd" ${state.opts.add ? "checked" : ""}> Add to existing index instead of replacing</label></div></div>
+  <div class="card"><h2>Your accounts</h2>
+    <p class="sub">Google does not let other sites read storage quota or last sign-in, so enter them by hand (see <a href="https://one.google.com/storage" target="_blank" rel="noopener">Google One storage</a> and <i>Security → Your devices</i> in your Google account).
+    Then scan the unzipped Takeout <b>folder</b> or the Takeout <b>.zip</b> files directly.</p>
+    ${A.length ? `<div style="overflow:auto"><table><thead><tr><th>Account</th><th class="n">Total GB</th><th class="n">Used GB</th><th>Last sign-in</th><th class="n">Indexed</th><th></th></tr></thead><tbody>${A.map((a, i) => `<tr>
+      <td><span class="avatar" style="--c:${color(i)};display:inline-grid;width:24px;height:24px;font-size:12px;vertical-align:middle">${esc(a.name[0] || "?").toUpperCase()}</span> <b>${esc(a.name)}</b></td>
+      <td class="n"><input type="number" min="1" value="${a.totalGB}" data-id="${a.id}" data-k="totalGB" style="width:80px"></td>
+      <td class="n"><input type="number" min="0" step="0.1" value="${a.usedGB}" data-id="${a.id}" data-k="usedGB" style="width:80px"></td>
+      <td><input type="date" value="${esc(a.lastLogin || "")}" data-id="${a.id}" data-k="lastLogin"></td>
+      <td class="n">${num(a.files.length)}</td>
+      <td class="n" style="white-space:nowrap"><button class="btn sm" data-dir="${a.id}" ${job ? "disabled" : ""}>Scan folder</button> <button class="btn sm ghost" data-zip="${a.id}" ${job ? "disabled" : ""}>Scan .zip files</button> <button class="btn sm danger" data-rm="${a.id}">Remove</button></td></tr>`).join("")}</tbody></table></div>` : '<p class="mute">No accounts yet.</p>'}
+  </div>
+  <div class="card"><h2>How to get your data</h2><ol style="margin:0;padding-left:18px;color:var(--ink2)">
+   <li>Open <a href="https://takeout.google.com" target="_blank" rel="noopener">takeout.google.com</a> while signed in to the account, choose <b>Google Photos</b> only, and export.</li>
+   <li>Download the zip(s) when ready. You may keep them zipped or unzip them.</li>
+   <li>Click <b>Scan folder</b> (unzipped) or <b>Scan .zip files</b> (select all parts at once) for that account.</li></ol></div>`;
+  $("#addAcc").onclick = addAccount; $("#accName").onkeydown = e => { if (e.key === "Enter") addAccount(); };
+  $("#oSim").onchange = e => { state.opts.similar = e.target.checked; save(); }; $("#oFace").onchange = e => { state.opts.faces = e.target.checked; save(); }; $("#oAdd").onchange = e => { state.opts.add = e.target.checked; save(); };
+  el.querySelectorAll("input[data-id]").forEach(i => i.onchange = () => { const a = A.find(x => x.id === i.dataset.id); a[i.dataset.k] = i.type === "number" ? Math.max(0, +i.value || 0) : i.value; save(); });
+  el.querySelectorAll("[data-dir]").forEach(b => b.onclick = () => { pickFor = b.dataset.dir; $("#pickDir").click(); });
+  el.querySelectorAll("[data-zip]").forEach(b => b.onclick = () => { pickFor = b.dataset.zip; $("#pickZip").click(); });
+  el.querySelectorAll("[data-rm]").forEach(b => b.onclick = () => { if (confirm("Remove this account and its index?")) { state.accounts = state.accounts.filter(a => a.id !== b.dataset.rm); save(); render(); } });
+}
+function addAccount() {
+  const name = $("#accName").value.trim(); if (!name) return;
+  state.accounts.push({ id: Date.now().toString(36) + Math.random().toString(36).slice(2, 5), name, totalGB: 15, usedGB: 0, lastLogin: "", files: [], scannedAt: 0 });
+  save(); render(); toast("Account added – now set its storage and scan its Takeout.");
+}
+function jobHtml() {
+  if (!job) return "";
+  return `<div class="progress"><div class="row" style="justify-content:space-between"><b>${esc(job.title)}</b><button class="btn sm ghost" id="cancelJob">Cancel</button></div><div id="jobmsg" class="mute">${esc(job.msg)}</div><div class="bar"><i id="jobbar" style="width:${job.pct}%"></i></div></div>`;
+}
+function jobUpdate(msg, pct) { if (!job) return; job.msg = msg; job.pct = pct; const m = $("#jobmsg"); if (m) m.textContent = msg; const b = $("#jobbar"); if (b) b.style.width = pct + "%"; }
+$("#pickDir").onchange = e => { const fs = [...e.target.files]; e.target.value = ""; if (pickFor && fs.length) scan(pickFor, fs.map(f => entryFromFile(f))); };
+$("#pickZip").onchange = async e => {
+  const fs = [...e.target.files]; e.target.value = ""; if (!pickFor || !fs.length) return;
+  const acc = pickFor; job = { title: "Reading zip directories…", msg: "", pct: 0 }; rAccounts();
+  try { let all = []; for (const f of fs) all = all.concat(await readZip(f)); scan(acc, all); } catch (err) { job = null; toast("Could not read zip: " + err.message); render(); }
+};
+
+/* ============ sources: folder files and zip files ============ */
+function entryFromFile(f) {
+  const rel = f.webkitRelativePath || f.name;
+  return { path: rel, dir: dirOf(rel), name: f.name, size: f.size, mtime: f.lastModified, blob: async () => f };
+}
+const u64 = (dv, o) => dv.getUint32(o, true) + dv.getUint32(o + 4, true) * 4294967296;
+async function readZip(file) {
+  const tl = Math.min(file.size, 70000), tail = new DataView(await file.slice(file.size - tl).arrayBuffer());
+  let i = tail.byteLength - 22; for (; i >= 0; i--) if (tail.getUint32(i, true) === 0x06054b50) break;
+  if (i < 0) throw new Error(file.name + " is not a valid zip");
+  let count = tail.getUint16(i + 10, true), cdSize = tail.getUint32(i + 12, true), cdOff = tail.getUint32(i + 16, true);
+  if (cdOff === 0xFFFFFFFF || cdSize === 0xFFFFFFFF || count === 0xFFFF) {
+    if (i < 20 || tail.getUint32(i - 20, true) !== 0x07064b50) throw new Error("zip64 locator missing in " + file.name);
+    const z = new DataView(await file.slice(u64(tail, i - 12), u64(tail, i - 12) + 56).arrayBuffer());
+    count = u64(z, 32); cdSize = u64(z, 40); cdOff = u64(z, 48);
+  }
+  const cd = new DataView(await file.slice(cdOff, cdOff + cdSize).arrayBuffer()), dec = new TextDecoder(), out = [];
+  for (let p = 0; p + 46 <= cd.byteLength && cd.getUint32(p, true) === 0x02014b50;) {
+    const method = cd.getUint16(p + 10, true), dt = cd.getUint16(p + 12, true), dd = cd.getUint16(p + 14, true);
+    let csize = cd.getUint32(p + 20, true), usize = cd.getUint32(p + 24, true), off = cd.getUint32(p + 42, true);
+    const nl = cd.getUint16(p + 28, true), el = cd.getUint16(p + 30, true), cl = cd.getUint16(p + 32, true);
+    const name = dec.decode(new Uint8Array(cd.buffer, cd.byteOffset + p + 46, nl));
+    for (let q = p + 46 + nl, end = q + el; q + 4 <= end;) {
+      const id = cd.getUint16(q, true), sz = cd.getUint16(q + 2, true);
+      if (id === 1) { let r = q + 4; if (usize === 0xFFFFFFFF) { usize = u64(cd, r); r += 8; } if (csize === 0xFFFFFFFF) { csize = u64(cd, r); r += 8; } if (off === 0xFFFFFFFF) off = u64(cd, r); }
+      q += 4 + sz;
+    }
+    p += 46 + nl + el + cl;
+    if (name.endsWith("/")) continue;
+    const mtime = new Date((dd >> 9) + 1980, ((dd >> 5) & 15) - 1, dd & 31, dt >> 11, (dt >> 5) & 63, (dt & 31) * 2).getTime();
+    const o = off, cs = csize;
+    out.push({
+      path: file.name + "::" + name, dir: dirOf(name), name: baseOf(name), size: usize, mtime,
+      blob: async () => {
+        const h = new DataView(await file.slice(o, o + 30).arrayBuffer()), st = o + 30 + h.getUint16(26, true) + h.getUint16(28, true), raw = file.slice(st, st + cs);
+        if (method === 0) return raw;
+        if (method !== 8) throw new Error("unsupported zip method " + method);
+        return new Response(raw.stream().pipeThrough(new DecompressionStream("deflate-raw"))).blob();
+      }
+    });
+  }
+  return out;
+}
+
+/* ============ hashing ============ */
+async function digest(blob) {
+  const CH = 4 << 20; let buf = null, data;
+  if (blob.size <= 48 << 20) { buf = await blob.arrayBuffer(); data = buf; }
+  else { // very large video: head + middle + tail + size
+    const mid = Math.floor(blob.size / 2), ps = await Promise.all([blob.slice(0, CH), blob.slice(mid, mid + CH), blob.slice(blob.size - CH)].map(b => b.arrayBuffer()));
+    const sz = new TextEncoder().encode("|" + blob.size), all = new Uint8Array(CH * 3 + sz.length); let o = 0; for (const p of ps) { all.set(new Uint8Array(p), o); o += p.byteLength; } all.set(sz, o); data = all.buffer;
+  }
+  const d = new Uint8Array(await crypto.subtle.digest("SHA-256", data)); let s = ""; for (let i = 0; i < 10; i++) s += d[i].toString(16).padStart(2, "0");
+  return { h: s + "-" + blob.size, buf };
+}
+async function bitmapOf(blob, w, h) { return createImageBitmap(blob, { resizeWidth: w, resizeHeight: h, resizeQuality: "high" }); }
+async function dhash(blob) { // 64-bit difference hash, robust to resize/recompression
+  const bm = await bitmapOf(blob, 72, 64), c = new OffscreenCanvas(9, 8), x = c.getContext("2d", { willReadFrequently: true });
+  x.imageSmoothingQuality = "high"; x.drawImage(bm, 0, 0, 9, 8); bm.close();
+  const px = x.getImageData(0, 0, 9, 8).data, g = i => 0.299 * px[i * 4] + 0.587 * px[i * 4 + 1] + 0.114 * px[i * 4 + 2];
+  let v = 0n; for (let r = 0; r < 8; r++) for (let q = 0; q < 8; q++) v = (v << 1n) | (g(r * 9 + q) > g(r * 9 + q + 1) ? 1n : 0n);
+  return v.toString(16).padStart(16, "0");
+}
+
+/* ============ faces (optional, loaded on demand) ============ */
+const FACE_CDN = "https://cdn.jsdelivr.net/npm/@vladmandic/face-api@1.7.13/";
+let facePromise = null;
+function loadFaceApi() {
+  return facePromise ||= new Promise((res, rej) => {
+    const s = document.createElement("script"); s.src = FACE_CDN + "dist/face-api.js";
+    s.onload = async () => { try { const M = FACE_CDN + "model/"; await faceapi.nets.tinyFaceDetector.loadFromUri(M); await faceapi.nets.faceLandmark68Net.loadFromUri(M); await faceapi.nets.faceRecognitionNet.loadFromUri(M); res(faceapi); } catch (e) { rej(e); } };
+    s.onerror = () => rej(new Error("could not download face models (needs internet)")); document.head.appendChild(s);
+  });
+}
+const q8 = d => { let s = ""; for (const v of d) s += String.fromCharCode(Math.max(0, Math.min(255, Math.round(v * 200) + 128))); return btoa(s); };
+const dq8 = b => { const s = atob(b), o = new Float32Array(s.length); for (let i = 0; i < s.length; i++) o[i] = (s.charCodeAt(i) - 128) / 200; return o; };
+async function detectFaces(blob) {
+  const fa = await loadFaceApi(), bm = await bitmapOf(blob, 640, 480), c = document.createElement("canvas"); c.width = bm.width; c.height = bm.height; c.getContext("2d").drawImage(bm, 0, 0);
+  const rs = await fa.detectAllFaces(c, new fa.TinyFaceDetectorOptions({ inputSize: 416, scoreThreshold: 0.5 })).withFaceLandmarks().withFaceDescriptors(), out = [];
+  for (const r of rs.slice(0, 6)) {
+    const b = r.detection.box, t = document.createElement("canvas"); t.width = t.height = 48;
+    const m = Math.max(b.width, b.height) * 1.3, cx = b.x + b.width / 2, cy = b.y + b.height / 2;
+    t.getContext("2d").drawImage(c, cx - m / 2, cy - m / 2, m, m, 0, 0, 48, 48);
+    out.push({ d: q8(r.descriptor), th: t.toDataURL("image/jpeg", 0.6) });
+  }
+  bm.close(); return out;
+}
+
+/* ============ scanning ============ */
+function dateFromName(n) {
+  const m = n.match(/(?:^|[^0-9])((?:19|20)\d{2})[-_.]?(0[1-9]|1[0-2])[-_.]?(0[1-9]|[12]\d|3[01])(?:[^0-9]|$)/);
+  return m ? new Date(+m[1], +m[2] - 1, +m[3]).getTime() : null;
+}
+function occasionOf(dir) {
+  const parts = dir.split("/"), gi = parts.findIndex(p => /^google (photos|foto)/i.test(p)), rest = gi >= 0 ? parts.slice(gi + 1) : parts.slice(-1), alb = rest[rest.length - 1];
+  if (!alb || /^photos from \d{4}$/i.test(alb) || /^(archive|trash|bin|untitled)$/i.test(alb)) return "";
+  return alb;
+}
+async function scan(accId, entries) {
+  const acc = state.accounts.find(a => a.id === accId); if (!acc) return;
+  job = { title: "Scanning " + acc.name, msg: "Preparing…", pct: 0, cancel: false }; if (view === "accounts") rAccounts();
+  const cb = $("#cancelJob"); if (cb) cb.onclick = () => { job.cancel = true; };
+  const ts = new Map(), jsons = entries.filter(e => /\.json$/i.test(e.name) && e.size < 2e6), media = entries.filter(e => MEDIA.test(e.name));
+  try {
+    for (let i = 0; i < jsons.length; i++) {
+      if (job.cancel) throw new Error("cancelled"); if (i % 100 === 0) { jobUpdate(`Reading metadata ${num(i)}/${num(jsons.length)}…`, 0); await new Promise(r => setTimeout(r)); }
+      try { const o = JSON.parse(await (await jsons[i].blob()).text()), t = o.photoTakenTime && +o.photoTakenTime.timestamp; if (t && o.title) ts.set(jsons[i].dir + "/" + o.title, t * 1000); } catch (e) { }
+    }
+    const out = []; let next = 0, done = 0, faceErr = false; const useFaces = state.opts.faces;
+    if (useFaces) { jobUpdate("Loading face models…", 0); try { await loadFaceApi(); } catch (e) { faceErr = true; toast("Faces skipped: " + e.message); } }
+    const worker = async () => {
+      while (next < media.length && !job.cancel) {
+        const e = media[next++];
+        try {
+          const blob = await e.blob(), { h, buf } = await digest(blob), img = DECODABLE.test(e.name) && blob.size < 40e6;
+          const view_ = buf ? new Blob([buf]) : blob; let ph = "", faces;
+          if (state.opts.similar && img) try { ph = await dhash(view_); } catch (x) { }
+          if (useFaces && !faceErr && img) try { faces = await detectFaces(view_); } catch (x) { faceErr = true; toast("Face detection failed: " + x.message); }
+          const k1 = e.dir + "/" + e.name, k2 = e.dir + "/" + e.name.replace(/-edited(?=\.[^.]+$)/i, "");
+          let t = ts.get(k1) ?? ts.get(k2), src = t ? "meta" : "";
+          if (!t) { t = dateFromName(e.name); src = t ? "name" : ""; } if (!t) { t = e.mtime; src = "mtime"; }
+          const f = { n: e.name, s: e.size || blob.size, t, y: new Date(t).getFullYear(), o: occasionOf(e.dir), h, ph, k: VIDEO.test(e.name) ? "v" : "p", p: e.path, src };
+          if (faces && faces.length) f.f = faces; out.push(f);
+        } catch (x) { out.push({ n: e.name, s: e.size || 0, t: e.mtime, y: new Date(e.mtime).getFullYear(), o: occasionOf(e.dir), h: "err-" + e.path, ph: "", k: VIDEO.test(e.name) ? "v" : "p", p: e.path, src: "mtime" }); }
+        done++; if (done % 10 === 0 || done === media.length) { jobUpdate(`${num(done)} / ${num(media.length)} files processed`, done / media.length * 100); await new Promise(r => setTimeout(r)); }
+      }
+    };
+    await Promise.all([worker(), worker(), worker()]);
+    if (job.cancel) throw new Error("cancelled");
+    acc.files = state.opts.add ? acc.files.filter(o => !out.some(n => n.p === o.p)).concat(out) : out;
+    if (!acc.usedGB) acc.usedGB = +(acc.files.reduce((s, f) => s + f.s, 0) / 1e9).toFixed(1);
+    acc.scannedAt = Date.now(); job = null; _dc = null; await saveNow().catch(e => toast("Index too large to save: " + e)); toast(`Indexed ${num(out.length)} files for ${acc.name}`);
+  } catch (e) { job = null; toast(e.message === "cancelled" ? "Scan cancelled – nothing changed." : "Scan failed: " + e.message); }
+  render();
+}
+
+/* ============ Year × Occasion ============ */
+let sel = null;
+function rTimeline() {
+  const el = $("#view"), A = state.accounts.filter(a => a.files.length);
+  if (!A.length) { el.innerHTML = emptyState("Scan an account to see which years and occasions it holds."); return; }
+  const years = [...new Set(A.flatMap(a => a.files.map(f => f.y)))].sort((a, b) => b - a);
+  let h = `<div class="card"><h2>Photos per year per account</h2><p class="sub">Click a count to see that account's occasions for the year.</p><div style="overflow:auto"><table><thead><tr><th>Year</th>${A.map(a => `<th class="n">${esc(a.name)}</th>`).join("")}<th>Occasions</th></tr></thead><tbody>`;
+  for (const y of years) {
+    const occ = new Map(); for (const a of A) for (const f of a.files) if (f.y === y && f.o) { const e = occ.get(f.o) || {}; e[a.id] = (e[a.id] || 0) + 1; occ.set(f.o, e); }
+    h += `<tr><td><b>${y}</b></td>${A.map(a => { const c = a.files.filter(f => f.y === y).length; return `<td class="n" ${c ? `data-y="${y}" data-a="${a.id}" style="cursor:pointer"` : ""}>${c ? num(c) : '<span class="mute">–</span>'}</td>`; }).join("")}<td>${[...occ].sort((a, b) => Object.values(b[1]).reduce((s, x) => s + x, 0) - Object.values(a[1]).reduce((s, x) => s + x, 0)).slice(0, 10).map(([o, e]) => `<span class="tag" title="${esc(A.filter(a => e[a.id]).map(a => a.name + ": " + e[a.id]).join("\n"))}">${esc(o)}</span>`).join("") || '<span class="mute">no albums</span>'}</td></tr>`;
+  }
+  h += `</tbody></table></div></div>`;
+  if (sel) { const a = A.find(x => x.id === sel.a); if (a) { const o = new Map(); a.files.filter(f => f.y === sel.y).forEach(f => o.set(f.o || "(no album)", (o.get(f.o || "(no album)") || 0) + 1)); h += `<div class="card"><h2>${sel.y} in ${esc(a.name)}</h2><table><tbody>${[...o].sort((x, y) => y[1] - x[1]).map(([n, c]) => `<tr><td>${esc(n)}</td><td class="n">${num(c)}</td></tr>`).join("")}</tbody></table></div>`; } }
+  el.innerHTML = h + `<p class="mute">Dates come from Takeout's JSON sidecars (date taken), else the file name, else the file modified time.</p>`;
+  el.querySelectorAll("td[data-y]").forEach(td => td.onclick = () => { sel = { y: +td.dataset.y, a: td.dataset.a }; rTimeline(); });
+}
+
+/* ============ Duplicates ============ */
+let dupMode = "exact", dupLimit = 40;
+function rDuplicates() {
+  const el = $("#view");
+  if (!state.accounts.some(a => a.files.length)) { el.innerHTML = emptyState("Scan at least two accounts to find duplicates."); return; }
+  const d = derived(), sm = state.opts.similar ? similarGroups() : null;
+  let h = `<div class="seg"><button data-m="exact" class="${dupMode === "exact" ? "on" : ""}">Exact copies (${num(d.groups.length)})</button><button data-m="similar" class="${dupMode === "similar" ? "on" : ""}">Similar photos${sm ? " (" + num(sm.groups.length) + ")" : ""}</button></div>`;
+  const row = (e, keep) => `<tr><td style="width:70px">${keep ? '<span class="keep">KEEP</span>' : '<span class="mute">extra</span>'}</td><td>${esc(e.acc.name)}</td><td>${e.f.o ? esc(e.f.o) : '<span class="mute">no album</span>'}</td><td>${fmtDay(e.f.t)}</td><td class="n">${fmtBytes(e.f.s)}</td><td class="mute">${esc(e.f.n)}</td></tr>`;
+  if (dupMode === "exact") {
+    h += `<div class="card"><p style="margin:0"><b>${num(d.groups.length)}</b> groups · <b>${num(d.cross)}</b> span several accounts · reclaimable <b>${fmtBytes(d.wasted)}</b></p></div>` +
+      d.groups.slice(0, dupLimit).map(g => `<div class="grp"><div class="grp-h"><b>${esc(g[0].f.n)}</b><span class="mute">${g.length} copies · ${fmtBytes(g[0].f.s)} each</span></div><table><tbody>${g.map((e, i) => row(e, !i)).join("")}</tbody></table></div>`).join("") +
+      (d.groups.length > dupLimit ? '<button class="btn ghost" id="more">Show more</button>' : "");
+  } else if (!sm) h += '<div class="card empty">Enable "Find visually similar photos" in Accounts & scan and rescan.</div>';
+  else {
+    h += `<div class="card"><p style="margin:0"><b>${num(sm.groups.length)}</b> groups of photos that look alike (resized, re-compressed or lightly edited) · potential saving <b>${fmtBytes(sm.wasted)}</b>. The largest file is suggested as the keeper – review before deleting. Videos and HEIC photos are not compared.</p></div>` +
+      sm.groups.slice(0, dupLimit).map(g => `<div class="grp"><div class="grp-h"><b>${esc(g[0].f.n)}</b><span class="mute">${g.length} look-alikes</span></div><table><tbody>${g.map((e, i) => row(e, !i)).join("")}</tbody></table></div>`).join("") +
+      (sm.groups.length > dupLimit ? '<button class="btn ghost" id="more">Show more</button>' : "");
+  }
+  el.innerHTML = h;
+  el.querySelectorAll(".seg button").forEach(b => b.onclick = () => { dupMode = b.dataset.m; dupLimit = 40; rDuplicates(); });
+  const m = $("#more"); if (m) m.onclick = () => { dupLimit += 100; rDuplicates(); };
+}
+
+/* ============ People ============ */
+function rPeople() {
+  const el = $("#view"), faces = [];
+  state.accounts.forEach(a => a.files.forEach(f => (f.f || []).forEach((x, i) => faces.push({ a, f, i, key: f.h + "#" + i, v: x }))));
+  if (!faces.length) { el.innerHTML = `<div class="card empty"><h3>No faces indexed</h3><p>Tick <b>Detect faces</b> in Accounts & scan, then rescan an account. Face models are downloaded once from a CDN (internet needed); recognition itself runs on your device.<br><br><b>Experimental:</b> accuracy depends on photo quality, and large libraries scan slowly.</p></div>`; return; }
+  const cl = []; // greedy clustering on 128-d descriptors
+  for (const x of faces) { x.d = dq8(x.v.d); let best = null, bd = 0.5; for (const c of cl) { const r = c[0].d; let s = 0; for (let k = 0; k < 128; k++) { const t = r[k] - x.d[k]; s += t * t; } s = Math.sqrt(s); if (s < bd) { bd = s; best = c; } } best ? best.push(x) : cl.push([x]); }
+  cl.sort((a, b) => b.length - a.length);
+  el.innerHTML = `<div class="card"><h2>${num(cl.length)} people groups from ${num(faces.length)} faces</h2><p class="sub">Name a group to label it. Groups are suggestions – similar-looking people can merge.</p>
+   <div class="people">${cl.slice(0, 60).map((c, i) => { const ac = [...new Set(c.map(x => x.a.name))], ys = c.map(x => x.f.y); const nm = (c.map(x => state.people[x.key]).find(Boolean)) || ""; return `<div class="person"><img src="${c[0].v.th}" alt=""><input type="text" placeholder="Name…" value="${esc(nm)}" data-k="${esc(c[0].key)}"><div class="mute" style="font-size:12px;margin-top:4px">${num(c.length)} photos · ${Math.min(...ys)}–${Math.max(...ys)}<br>${ac.length} account${ac.length > 1 ? "s" : ""}</div></div>`; }).join("")}</div></div>`;
+  el.querySelectorAll("input[data-k]").forEach(i => i.onchange = () => { state.people[i.dataset.k] = i.value.trim(); save(); });
+}
+
+/* ============ Consolidate ============ */
+let conTarget = "", conSimilar = false;
+function consolidationPlan(target) {
+  const d = derived(), keep = new Map(); // exact hash -> keeper
+  for (const [h, g] of d.exact) keep.set(h, g[0]);
+  for (const a of state.accounts) for (const f of a.files) if (f.h.startsWith("err-")) keep.set(f.h, { acc: a, f });
+  let items = [...keep.values()];
+  if (conSimilar && state.opts.similar) { const drop = new Set(); for (const g of similarGroups().groups) for (const e of g.slice(1)) drop.add(e.f.h); items = items.filter(e => !drop.has(e.f.h)); }
+  const inTarget = new Set(state.accounts.find(a => a.id === target)?.files.map(f => f.h) || []);
+  const move = items.filter(e => !inTarget.has(e.f.h)), used = new Set(), plan = [];
+  for (const e of move.sort((a, b) => a.f.t - b.f.t)) {
+    const clean = s => String(s).replace(/[\\/:*?"<>|]/g, "_").trim(), dir = `${e.f.y}/${clean(e.f.o || "Unsorted")}`; let name = e.f.n, n = 1;
+    while (used.has(dir + "/" + name)) { const dot = e.f.n.lastIndexOf("."); name = dot > 0 ? e.f.n.slice(0, dot) + "_" + (++n) + e.f.n.slice(dot) : e.f.n + "_" + (++n); }
+    used.add(dir + "/" + name); plan.push({ account: e.acc.name, src: e.f.p, dest: dir + "/" + name, bytes: e.f.s, year: e.f.y, occasion: e.f.o });
+  }
+  return { items, plan, keepBytes: items.reduce((s, e) => s + e.f.s, 0), moveBytes: plan.reduce((s, p) => s + p.bytes, 0) };
+}
+function rConsolidate() {
+  const el = $("#view"), A = state.accounts.filter(a => a.files.length);
+  if (A.length < 1) { el.innerHTML = emptyState("Scan your accounts first, then plan how to merge them."); return; }
+  if (!A.some(a => a.id === conTarget)) conTarget = A[0].id;
+  const tgt = A.find(a => a.id === conTarget), r = consolidationPlan(conTarget), free = Math.max(0, tgt.totalGB - tgt.usedGB) * 1e9, fits = r.moveBytes <= free;
+  const dupBytes = A.reduce((s, a) => s + accStats(a).bytes, 0) - r.keepBytes;
+  el.innerHTML = `<div class="card"><h2>Merge everything into one account</h2><p class="sub">Pick the account that will become your main library. Photo Hub works out what is missing there, and prepares a de-duplicated, year/occasion-organised folder tree to copy and upload.</p>
+   <div class="row"><label>Target account <select id="ct">${A.map(a => `<option value="${a.id}" ${a.id === conTarget ? "selected" : ""}>${esc(a.name)}</option>`).join("")}</select></label>
+   <label><input type="checkbox" id="cs" ${conSimilar ? "checked" : ""} ${state.opts.similar ? "" : "disabled"}> Also drop visually similar photos (keeps largest)</label></div></div>
+   <div class="grid kpis"><div class="kpi"><div class="l">Unique library</div><div class="v">${fmtBytes(r.keepBytes)}</div><div class="d">${num(r.items.length)} files after removing ${fmtBytes(dupBytes)} of duplicates</div></div>
+   <div class="kpi"><div class="l">To bring into ${esc(tgt.name)}</div><div class="v">${fmtBytes(r.moveBytes)}</div><div class="d">${num(r.plan.length)} files not already there</div></div>
+   <div class="kpi"><div class="l">Free in target</div><div class="v">${(free / 1e9).toFixed(1)} GB</div><div class="d"><span class="pill ${fits ? "ok" : "bad"}">${fits ? "Fits" : "Short by " + fmtBytes(r.moveBytes - free)}</span></div></div></div>
+   ${fits ? "" : `<div class="alert warn"><span>The target does not have enough free space. Buy more Google One storage, delete duplicates from the target first, or choose a bigger account.</span></div>`}
+   <div class="card"><h2>Generate files</h2><p class="sub">The script copies the files from your Takeout folders/zips into <code>Consolidated/Year/Occasion/</code> on your computer (it never touches Google). Then upload that folder to the target account with Google Photos.</p>
+   <div class="row"><button class="btn" id="gScript">Download copy script (Python)</button><button class="btn ghost" id="gPlan">Download plan (CSV)</button><button class="btn ghost" id="gDel">Download "safe to delete" list (CSV)</button></div></div>`;
+  $("#ct").onchange = e => { conTarget = e.target.value; rConsolidate(); }; $("#cs").onchange = e => { conSimilar = e.target.checked; rConsolidate(); };
+  $("#gPlan").onclick = () => dl("consolidation-plan.csv", csv([["from_account", "source_path", "destination", "bytes", "year", "occasion"], ...r.plan.map(p => [p.account, p.src, p.dest, p.bytes, p.year, p.occasion])]));
+  $("#gDel").onclick = () => dl("safe-to-delete.csv", csv([["account", "album", "file", "bytes", "reason", "kept_in_account"], ...derived().groups.flatMap(g => g.slice(1).map(e => [e.acc.name, e.f.o, e.f.n, e.f.s, "exact copy", g[0].acc.name]))]));
+  $("#gScript").onclick = () => dl("consolidate.py", pyScript(r.plan), "text/x-python");
+}
+function pyScript(plan) {
+  const accs = [...new Set(plan.map(p => p.account))];
+  return `#!/usr/bin/env python3
+"""Generated by Photo Hub. Copies de-duplicated photos into Consolidated/<Year>/<Occasion>/.
+Edit ROOTS: for each account, the folder that CONTAINS the Takeout folder (or the .zip files) you scanned."""
+import json, os, shutil, sys, zipfile
+ROOTS = {
+${accs.map(a => `    ${JSON.stringify(a)}: r"EDIT/THIS/FOLDER",  # ${a.replace(/[^\w@.\- ]/g, "")}`).join("\n")}
+}
+OUT = "Consolidated"
+PLAN = json.loads(r'''${JSON.stringify(plan.map(p => [p.account, p.src, p.dest])).replace(/'''/g, "")}''')
+zips = {}
+ok = bad = 0
+for acc, src, dest in PLAN:
+    root = ROOTS.get(acc)
+    if not root or not os.path.isdir(root):
+        print("Set ROOTS for", acc); sys.exit(1)
+    out = os.path.join(OUT, *dest.split("/")); os.makedirs(os.path.dirname(out), exist_ok=True)
+    try:
+        if "::" in src:
+            z, inner = src.split("::", 1)
+            zf = zips.get((acc, z)) or zips.setdefault((acc, z), zipfile.ZipFile(os.path.join(root, z)))
+            with zf.open(inner) as a, open(out, "wb") as b: shutil.copyfileobj(a, b)
+        else:
+            shutil.copy2(os.path.join(root, *src.split("/")), out)
+        ok += 1
+    except Exception as e:
+        bad += 1; print("FAILED", src, e)
+print("Copied", ok, "files;", bad, "failed. Upload the '" + OUT + "' folder to your main Google account.")
+`;
+}
+
+/* ============ Export & reset ============ */
+const csv = rows => rows.map(r => r.map(v => `"${String(v ?? "").replace(/"/g, '""')}"`).join(",")).join("\n");
+function dl(name, text, type = "text/csv") { const a = document.createElement("a"); a.href = URL.createObjectURL(new Blob([text], { type })); a.download = name; a.click(); setTimeout(() => URL.revokeObjectURL(a.href), 2000); }
+function rData() {
+  const el = $("#view"), n = state.accounts.reduce((s, a) => s + a.files.length, 0);
+  el.innerHTML = `<div class="card"><h2>Your data</h2><p class="sub">${num(n)} files indexed across ${state.accounts.length} accounts. The index (names, dates, sizes, hashes) lives in this browser only – photos are never copied.</p>
+   <div class="row"><button class="btn ghost" id="eIdx">Index (CSV)</button><button class="btn ghost" id="eDup">Duplicates (CSV)</button><button class="btn ghost" id="eJson">Full backup (JSON)</button><label class="btn ghost">Restore backup<input type="file" id="iJson" accept=".json" hidden></label></div></div>
+   <div class="card"><h2>Danger zone</h2><p class="sub">Removes every account and index from this browser.</p><button class="btn danger" id="eReset">Delete all saved data</button></div>`;
+  $("#eIdx").onclick = () => dl("photo-index.csv", csv([["account", "file", "path", "type", "bytes", "taken", "year", "occasion", "hash", "similar_hash", "date_source"], ...state.accounts.flatMap(a => a.files.map(f => [a.name, f.n, f.p, f.k === "v" ? "video" : "photo", f.s, new Date(f.t).toISOString(), f.y, f.o, f.h, f.ph, f.src]))]));
+  $("#eDup").onclick = () => dl("duplicates.csv", csv([["group", "action", "account", "album", "file", "bytes"], ...derived().groups.flatMap((g, i) => g.map((e, j) => [i + 1, j ? "extra" : "keep", e.acc.name, e.f.o, e.f.n, e.f.s]))]));
+  $("#eJson").onclick = () => dl("photohub-backup.json", JSON.stringify(state), "application/json");
+  $("#iJson").onchange = async e => { try { const o = JSON.parse(await e.target.files[0].text()); if (!Array.isArray(o.accounts)) throw new Error("not a Photo Hub backup"); state = Object.assign(state, o); _dc = null; await saveNow(); toast("Backup restored"); render(); } catch (x) { toast("Restore failed: " + x.message); } };
+  $("#eReset").onclick = async () => { if (confirm("Delete all accounts and indexes from this browser?")) { state = { accounts: [], people: {}, opts: state.opts }; _dc = null; await saveNow(); render(); } };
+}
+
+init();
