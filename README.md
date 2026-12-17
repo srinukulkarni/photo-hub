@@ -23,6 +23,7 @@ Since March 2025 the Google Photos API only exposes photos an app uploaded itsel
 | **Duplicates** | Exact (SHA-256) and similar (perceptual dHash) groups with a suggested keeper |
 | **People** *(experimental)* | Optional face grouping via face-api.js (models downloaded from a CDN once) |
 | **Consolidate** | Choose a target account; get what's missing, fit check against free space, a Python copy script building `Consolidated/Year/Occasion/`, plan CSV and "safe to delete" CSV |
+| **9Drive import** *(optional)* | Pull real total/used storage for each Google account from your self-hosted [9Drive](https://github.com/zenhosta/9drive): paste the JSON from `GET /connected-accounts`, or connect directly (needs CORS allowing this page's origin) |
 | **Export** | CSV index/duplicates, JSON backup & restore |
 
 ## Limits

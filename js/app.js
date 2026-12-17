@@ -188,11 +188,23 @@ function rAccounts() {
       <label><input type="checkbox" id="oSim" ${state.opts.similar ? "checked" : ""}> Find visually similar photos (slower)</label>
       <label><input type="checkbox" id="oFace" ${state.opts.faces ? "checked" : ""}> Detect faces (experimental – downloads ~7 MB of models)</label>
       <label><input type="checkbox" id="oAdd" ${state.opts.add ? "checked" : ""}> Add to existing index instead of replacing</label></div></div>
+  <div class="card" id="nineCard"><h2>Pull storage from 9Drive <span class="pill mute">optional</span></h2>
+    <p class="sub">If you run <a href="https://github.com/zenhosta/9drive" target="_blank" rel="noopener">9Drive</a>, import the real total / used / free space of every Google account connected to it instead of typing it. Existing accounts are matched by email; new ones are added.</p>
+    <div class="row"><input type="text" id="nUrl" placeholder="https://your-9drive-backend (API address)" size="40" value="${esc(state.nineUrl || "")}"><button class="btn ghost sm" id="nToggle">Show methods</button></div>
+    <div id="nBody" class="hide" style="display:none;margin-top:12px">
+      <p style="margin:0 0 6px"><b>A. Paste (works everywhere, nothing sensitive typed here)</b> – run in a terminal, then paste the printed JSON below:</p>
+      <pre id="nCmd" style="background:var(--bg);padding:10px;border-radius:8px;overflow:auto;font-size:12px;margin:0 0 8px"></pre>
+      <textarea id="nPaste" rows="4" style="width:100%;font:12px monospace;border:1px solid var(--line);border-radius:8px;padding:8px;background:var(--panel);color:var(--ink)" placeholder='{"accounts":[...]}'></textarea>
+      <div class="row" style="margin:8px 0 14px"><button class="btn sm" id="nImport">Import pasted JSON</button></div>
+      <p style="margin:0 0 6px"><b>B. Direct</b> – signs in to your 9Drive from this page. Only works if your 9Drive backend allows this page's origin (<code id="nOrigin"></code>) in its CORS setting (<code>FRONTEND_URL</code>). Your password is sent only to your 9Drive and is not saved.</p>
+      <div class="row"><input type="text" id="nEmail" placeholder="9Drive login email"><input type="password" id="nPass" placeholder="password" style="font:inherit;border:1px solid var(--line);border-radius:8px;padding:6px 9px;background:var(--panel);color:var(--ink)"><button class="btn sm" id="nConnect">Connect & import</button></div>
+      <div id="nMsg" class="mute" style="margin-top:8px"></div>
+    </div></div>
   <div class="card"><h2>Your accounts</h2>
-    <p class="sub">Google does not let other sites read storage quota or last sign-in, so enter them by hand (see <a href="https://one.google.com/storage" target="_blank" rel="noopener">Google One storage</a> and <i>Security → Your devices</i> in your Google account).
+    <p class="sub">Google does not let this page read storage quota or last sign-in itself, so enter them by hand, or import quotas from 9Drive above (see <a href="https://one.google.com/storage" target="_blank" rel="noopener">Google One storage</a> and <i>Security → Your devices</i> in your Google account).
     Then scan the unzipped Takeout <b>folder</b> or the Takeout <b>.zip</b> files directly.</p>
     ${A.length ? `<div style="overflow:auto"><table><thead><tr><th>Account</th><th class="n">Total GB</th><th class="n">Used GB</th><th>Last sign-in</th><th class="n">Indexed</th><th></th></tr></thead><tbody>${A.map((a, i) => `<tr>
-      <td><span class="avatar" style="--c:${color(i)};display:inline-grid;width:24px;height:24px;font-size:12px;vertical-align:middle">${esc(a.name[0] || "?").toUpperCase()}</span> <b>${esc(a.name)}</b></td>
+      <td><span class="avatar" style="--c:${color(i)};display:inline-grid;width:24px;height:24px;font-size:12px;vertical-align:middle">${esc(a.name[0] || "?").toUpperCase()}</span> <b>${esc(a.name)}</b>${a.storageSrc ? `<div class="mute" style="font-size:12px">storage from 9Drive · ${new Date(a.storageSrc.at).toLocaleString()}</div>` : ""}</td>
       <td class="n"><input type="number" min="1" value="${a.totalGB}" data-id="${a.id}" data-k="totalGB" style="width:80px"></td>
       <td class="n"><input type="number" min="0" step="0.1" value="${a.usedGB}" data-id="${a.id}" data-k="usedGB" style="width:80px"></td>
       <td><input type="date" value="${esc(a.lastLogin || "")}" data-id="${a.id}" data-k="lastLogin"></td>
@@ -205,7 +217,8 @@ function rAccounts() {
    <li>Click <b>Scan folder</b> (unzipped) or <b>Scan .zip files</b> (select all parts at once) for that account.</li></ol></div>`;
   $("#addAcc").onclick = addAccount; $("#accName").onkeydown = e => { if (e.key === "Enter") addAccount(); };
   $("#oSim").onchange = e => { state.opts.similar = e.target.checked; save(); }; $("#oFace").onchange = e => { state.opts.faces = e.target.checked; save(); }; $("#oAdd").onchange = e => { state.opts.add = e.target.checked; save(); };
-  el.querySelectorAll("input[data-id]").forEach(i => i.onchange = () => { const a = A.find(x => x.id === i.dataset.id); a[i.dataset.k] = i.type === "number" ? Math.max(0, +i.value || 0) : i.value; save(); });
+  el.querySelectorAll("input[data-id]").forEach(i => i.onchange = () => { const a = A.find(x => x.id === i.dataset.id); a[i.dataset.k] = i.type === "number" ? Math.max(0, +i.value || 0) : i.value; if (i.dataset.k !== "lastLogin") delete a.storageSrc; save(); });
+  nineWire();
   el.querySelectorAll("[data-dir]").forEach(b => b.onclick = () => { pickFor = b.dataset.dir; $("#pickDir").click(); });
   el.querySelectorAll("[data-zip]").forEach(b => b.onclick = () => { pickFor = b.dataset.zip; $("#pickZip").click(); });
   el.querySelectorAll("[data-rm]").forEach(b => b.onclick = () => { if (confirm("Remove this account and its index?")) { state.accounts = state.accounts.filter(a => a.id !== b.dataset.rm); save(); render(); } });
@@ -226,6 +239,46 @@ $("#pickZip").onchange = async e => {
   const acc = pickFor; job = { title: "Reading zip directories…", msg: "", pct: 0 }; rAccounts();
   try { let all = []; for (const f of fs) all = all.concat(await readZip(f)); scan(acc, all); } catch (err) { job = null; toast("Could not read zip: " + err.message); render(); }
 };
+
+/* ============ 9Drive storage import ============ */
+const GIB = 2 ** 30, r2 = x => Math.round(x * 100) / 100;
+function parseNine(text) {
+  const o = JSON.parse(text), arr = Array.isArray(o) ? o : o.accounts;
+  if (!Array.isArray(arr)) throw new Error("expected 9Drive JSON with an \"accounts\" list");
+  return arr.map(a => { const s = a.storageAccount || a; return { email: a.email || a.name || "", provider: a.provider || "google_drive", total: s.totalBytes ?? null, used: s.usedBytes ?? 0 }; });
+}
+function applyNine(list) {
+  let upd = 0, add = 0, skip = 0, unl = 0;
+  for (const x of list) {
+    if (x.provider !== "google_drive" || !x.email) { skip++; continue; }
+    let a = state.accounts.find(y => y.name.toLowerCase() === x.email.toLowerCase());
+    if (!a) { a = { id: Date.now().toString(36) + Math.random().toString(36).slice(2, 5), name: x.email, totalGB: 15, usedGB: 0, lastLogin: "", files: [], scannedAt: 0 }; state.accounts.push(a); add++; } else upd++;
+    if (x.total != null) a.totalGB = r2(Number(x.total) / GIB); else unl++;
+    a.usedGB = r2(Number(x.used) / GIB); a.storageSrc = { by: "9drive", at: Date.now() };
+  }
+  _dc = null; save();
+  return { upd, add, skip, unl };
+}
+const nineMsg = r => `Updated ${r.upd}, added ${r.add}${r.skip ? `, skipped ${r.skip} non-Google entries` : ""}${r.unl ? `, ${r.unl} with unlimited quota kept their total` : ""}.`;
+function nineWire() {
+  const url = $("#nUrl"), cmd = () => { const u = (url.value.trim().replace(/\/+$/, "")) || "YOUR_9DRIVE_API_URL";
+    $("#nCmd").textContent = `TOKEN=$(curl -s -X POST ${u}/auth/login -H 'Content-Type: application/json' \\\n  -d '{"email":"YOU@EXAMPLE.COM","password":"YOUR_PASSWORD"}' | python3 -c 'import sys,json;print(json.load(sys.stdin)["accessToken"])')\ncurl -s -H "Authorization: Bearer $TOKEN" ${u}/connected-accounts`; };
+  $("#nOrigin").textContent = location.origin; cmd(); url.oninput = cmd; url.onchange = () => { state.nineUrl = url.value.trim(); save(); };
+  $("#nToggle").onclick = () => { const b = $("#nBody"); b.style.display = b.style.display === "none" ? "block" : "none"; };
+  $("#nImport").onclick = () => { try { const r = applyNine(parseNine($("#nPaste").value)); toast(nineMsg(r)); render(); } catch (e) { $("#nMsg").textContent = "Import failed: " + e.message; } };
+  $("#nConnect").onclick = async () => {
+    const base = url.value.trim().replace(/\/+$/, ""), msg = $("#nMsg"); if (!base) { msg.textContent = "Enter your 9Drive API address first."; return; }
+    state.nineUrl = base; save(); msg.textContent = "Signing in…";
+    try {
+      const j = async (path, opt) => { const r = await fetch(base + path, opt); if (!r.ok) { let m = r.status; try { m = (await r.json()).message || m; } catch (e) { } throw new Error(m); } return r.json(); };
+      const { accessToken } = await j("/auth/login", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ email: $("#nEmail").value.trim(), password: $("#nPass").value }) });
+      $("#nPass").value = ""; const H = { Authorization: "Bearer " + accessToken };
+      msg.textContent = "Refreshing quotas…"; const first = await j("/connected-accounts", { headers: H });
+      await Promise.all((first.accounts || []).filter(a => a.provider === "google_drive").map(a => fetch(base + "/connected-accounts/" + a.id + "/sync-quota", { method: "POST", headers: H }).catch(() => { })));
+      const r = applyNine(parseNine(JSON.stringify(await j("/connected-accounts", { headers: H })))); toast(nineMsg(r)); render();
+    } catch (e) { msg.textContent = e instanceof TypeError ? `The browser could not reach 9Drive (network or CORS). 9Drive only allows the origin in its FRONTEND_URL; ${location.origin} is probably not allowed. Use method A instead.` : "Failed: " + e.message; }
+  };
+}
 
 /* ============ sources: folder files and zip files ============ */
 function entryFromFile(f) {
