@@ -27,8 +27,8 @@ const DB = {
 };
 let state = { accounts: [], people: {}, opts: { similar: true, faces: false, add: false } };
 let saveT;
-const save = () => { clearTimeout(saveT); saveT = setTimeout(() => DB.set("state", state).catch(e => toast("Could not save: " + e)), 250); };
-const saveNow = () => { clearTimeout(saveT); return DB.set("state", state); };
+const save = () => { if (state.demo) return; clearTimeout(saveT); saveT = setTimeout(() => DB.set("state", state).catch(e => toast("Could not save: " + e)), 250); };
+const saveNow = () => { clearTimeout(saveT); return state.demo ? Promise.resolve() : DB.set("state", state); };
 async function init() {
   try { const s = await DB.get("state"); if (s) state = Object.assign(state, s); else migrateV1(); } catch (e) { toast("Saved data unavailable: " + e); }
   state.opts ||= { similar: true, faces: false, add: false }; state.people ||= {};
@@ -113,8 +113,28 @@ function go(v) {
   const c = $("#accCnt"); if (c) c.textContent = state.accounts.length || "";
   render();
 }
-function render() { ({ overview: rOverview, accounts: rAccounts, timeline: rTimeline, duplicates: rDuplicates, people: rPeople, consolidate: rConsolidate, data: rData })[view](); const c = $("#accCnt"); if (c) c.textContent = state.accounts.length || ""; }
-const emptyState = (msg) => `<div class="card empty"><svg width="44" height="44" viewBox="0 0 24 24" fill="none" stroke="var(--mute)" stroke-width="1.5"><rect x="3" y="5" width="18" height="14" rx="3"/><circle cx="12" cy="12" r="3.2"/></svg><h3>Nothing here yet</h3><p>${msg}</p><button class="btn" onclick="go('accounts')">Go to Accounts & scan</button></div>`;
+function render() { const bn = $("#demoBar"); if (bn) bn.remove(); if (state.demo) { const d = document.createElement("div"); d.id = "demoBar"; d.className = "alert info"; d.style.margin = "0 28px"; d.innerHTML = '<span><b>Demo mode.</b> Everything below is made-up sample data. <a href="#" id="exitDemo">Exit demo</a> and add your own accounts.</span>'; $(".top").after(d); $("#exitDemo").onclick = e => { e.preventDefault(); exitDemo(); }; } ({ overview: rOverview, accounts: rAccounts, timeline: rTimeline, duplicates: rDuplicates, people: rPeople, consolidate: rConsolidate, data: rData })[view](); const c = $("#accCnt"); if (c) c.textContent = state.accounts.length || ""; }
+function demoState() {
+  let seed = 7; const rnd = () => (seed = (seed * 1664525 + 1013904223) >>> 0) / 4294967296, ri = (a, b) => a + Math.floor(rnd() * (b - a + 1));
+  const day = 864e5, now = Date.now(), ago = d => new Date(now - d * day).toISOString().slice(0, 10);
+  const defs = [["priya.family@gmail.com", 100, 71.4, 10, 2009, 2026, 2600], ["amma.photos@gmail.com", 15, 14.6, 40, 2012, 2022, 1500], ["appa.kulkarni@gmail.com", 15, 9.8, 300, 2010, 2019, 1100], ["srinu.k@gmail.com", 15, 13.9, 700, 2011, 2024, 1900], ["kids.moments@gmail.com", 30, 22.1, 60, 2018, 2026, 1700]];
+  const occ = { 0: ["Diwali", "Goa Trip 2019", "Wedding Anniversary", "Ooty Summer", "Birthday Party"], 1: ["Ganesh Chaturthi", "Temple Visit", "Family Reunion"], 2: ["Retirement Party", "Kashi Yatra", "Garden"], 3: ["Office Offsite", "Europe Trip", "Road Trip", "Diwali"], 4: ["School Annual Day", "Beach Holiday", "Birthday Party", "Science Fair"] };
+  const hx = () => { let v = 0n; for (let i = 0; i < 4; i++) v = (v << 16n) | BigInt(ri(0, 65535)); return v.toString(16).padStart(16, "0"); };
+  const accounts = defs.map((d, ai) => ({ id: "demo" + ai, name: d[0], totalGB: d[1], usedGB: d[2], lastLogin: ago(d[3]), files: [], scannedAt: now - ri(1, 6) * day }));
+  const all = [];
+  accounts.forEach((a, ai) => { const [, , , , y0, y1, n] = defs[ai];
+    for (let i = 0; i < n; i++) { const y = ri(y0, y1), vid = rnd() < 0.08, t = new Date(y, ri(0, 11), ri(1, 28), ri(8, 20)).getTime(), album = rnd() < 0.45 ? occ[ai][ri(0, occ[ai].length - 1)] + (rnd() < .5 ? " " + y : "") : "";
+      const h = "d" + ai + "x" + i + "-" + ri(1e6, 9e6), f = { n: (vid ? "VID_" : "IMG_") + (20000 + i) + (vid ? ".mp4" : ".jpg"), s: vid ? ri(8, 90) * 1e6 : ri(1, 6) * 1e6, t, y, o: album, h, ph: vid ? "" : hx(), k: vid ? "v" : "p", p: "demo/" + i, src: "meta" };
+      a.files.push(f); all.push([ai, f]); } });
+  // copies of the primary account's photos inside other accounts, and a few look-alikes
+  const prim = all.filter(([ai]) => ai === 0);
+  accounts.slice(1).forEach((a, k) => { for (let i = 0; i < 150 + k * 40; i++) { const f = { ...prim[ri(0, prim.length - 1)][1] }; f.o = rnd() < .5 ? "" : f.o; a.files.push(f); } });
+  accounts.forEach((a, ai) => { const imgs = a.files.filter(f => f.ph); for (let i = 0; i < 60; i++) { const src = imgs[ri(0, imgs.length - 1)], c = { ...src, h: src.h + "-r" + i, s: Math.round(src.s * 0.35), ph: (BigInt("0x" + src.ph) ^ (1n << BigInt(ri(0, 63)))).toString(16).padStart(16, "0") }; a.files.push(c); } });
+  return { accounts, people: {}, opts: { similar: true, faces: false, add: false }, demo: true };
+}
+const emptyState = (msg) => `<div class="card empty"><svg width="44" height="44" viewBox="0 0 24 24" fill="none" stroke="var(--mute)" stroke-width="1.5"><rect x="3" y="5" width="18" height="14" rx="3"/><circle cx="12" cy="12" r="3.2"/></svg><h3>Nothing here yet</h3><p>${msg}</p><div class="row" style="justify-content:center"><button class="btn" onclick="go('accounts')">Go to Accounts & scan</button>${state.accounts.length ? "" : '<button class="btn ghost" onclick="startDemo()">Explore with demo data</button>'}</div></div>`;
+function startDemo() { state = demoState(); _dc = null; go("overview"); toast("Demo mode – this is made-up data, nothing is saved."); }
+function exitDemo() { state = { accounts: [], people: {}, opts: { similar: true, faces: false, add: false } }; _dc = null; go("overview"); }
 
 /* ============ Overview dashboard ============ */
 function rOverview() {
@@ -422,10 +442,10 @@ function rTimeline() {
   const el = $("#view"), A = state.accounts.filter(a => a.files.length);
   if (!A.length) { el.innerHTML = emptyState("Scan an account to see which years and occasions it holds."); return; }
   const years = [...new Set(A.flatMap(a => a.files.map(f => f.y)))].sort((a, b) => b - a);
-  let h = `<div class="card"><h2>Photos per year per account</h2><p class="sub">Click a count to see that account's occasions for the year.</p><div style="overflow:auto"><table><thead><tr><th>Year</th>${A.map(a => `<th class="n">${esc(a.name)}</th>`).join("")}<th>Occasions</th></tr></thead><tbody>`;
+  let h = `<div class="card"><h2>Photos per year per account</h2><p class="sub">Click a count to see that account's occasions for the year.</p><div style="overflow:auto"><table><thead><tr><th>Year</th>${A.map(a => `<th class="n" style="white-space:nowrap">${esc(a.name.split("@")[0])}</th>`).join("")}<th>Top occasions</th></tr></thead><tbody>`;
   for (const y of years) {
     const occ = new Map(); for (const a of A) for (const f of a.files) if (f.y === y && f.o) { const e = occ.get(f.o) || {}; e[a.id] = (e[a.id] || 0) + 1; occ.set(f.o, e); }
-    h += `<tr><td><b>${y}</b></td>${A.map(a => { const c = a.files.filter(f => f.y === y).length; return `<td class="n" ${c ? `data-y="${y}" data-a="${a.id}" style="cursor:pointer"` : ""}>${c ? num(c) : '<span class="mute">–</span>'}</td>`; }).join("")}<td>${[...occ].sort((a, b) => Object.values(b[1]).reduce((s, x) => s + x, 0) - Object.values(a[1]).reduce((s, x) => s + x, 0)).slice(0, 10).map(([o, e]) => `<span class="tag" title="${esc(A.filter(a => e[a.id]).map(a => a.name + ": " + e[a.id]).join("\n"))}">${esc(o)}</span>`).join("") || '<span class="mute">no albums</span>'}</td></tr>`;
+    h += `<tr><td><b>${y}</b></td>${A.map(a => { const c = a.files.filter(f => f.y === y).length; return `<td class="n" ${c ? `data-y="${y}" data-a="${a.id}" style="cursor:pointer"` : ""}>${c ? num(c) : '<span class="mute">–</span>'}</td>`; }).join("")}<td style="min-width:340px">${(() => { const so = [...occ].sort((a, b) => Object.values(b[1]).reduce((s, x) => s + x, 0) - Object.values(a[1]).reduce((s, x) => s + x, 0)); return so.slice(0, 6).map(([o, e]) => `<span class="tag" title="${esc(A.filter(a => e[a.id]).map(a => a.name + ": " + e[a.id]).join("\n"))}">${esc(o)}</span>`).join("") + (so.length > 6 ? `<span class="mute"> +${so.length - 6} more</span>` : "") || '<span class="mute">no albums</span>'; })()}</td></tr>`;
   }
   h += `</tbody></table></div></div>`;
   if (sel) { const a = A.find(x => x.id === sel.a); if (a) { const o = new Map(); a.files.filter(f => f.y === sel.y).forEach(f => o.set(f.o || "(no album)", (o.get(f.o || "(no album)") || 0) + 1)); h += `<div class="card"><h2>${sel.y} in ${esc(a.name)}</h2><table><tbody>${[...o].sort((x, y) => y[1] - x[1]).map(([n, c]) => `<tr><td>${esc(n)}</td><td class="n">${num(c)}</td></tr>`).join("")}</tbody></table></div>`; } }
