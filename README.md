@@ -31,10 +31,15 @@ Since March 2025 the Google Photos API only exposes photos an app uploaded itsel
 | **Coverage heat-map** | Month-by-month grid that exposes gaps (missing accounts, failed exports) |
 | **Routine & reminders** | Yearly checklist, stale-scan and backup warnings, "what's new since last scan" |
 | **Backup** | Save/re-save the full index to a file you choose (e.g. a Google Drive/Dropbox folder); print the Overview as PDF |
+| **Blurry photos** | Sharpness score (Laplacian variance) measured at scan time, adjustable strictness, previews and checklist |
+| **People timeline** | Face grouping (bundled models); per person: first/last seen, photos per year, one face per year, occasions, photo list; same name merges groups |
+| **Upscale** | Fast resize+sharpen or AI (ESRGAN slim/medium, 2×/4×) on photos you pick; queue photos from Search/Blurry; download singly or as ZIP |
+| **Smart links** | Every "rescan / not scanned yet" message links to and highlights the exact control to fix it |
 | **Export** | CSV index/duplicates, JSON backup & restore |
 
 ## Limits
 - Similar-photo matching covers JPEG/PNG/WebP/GIF/BMP; videos and HEIC are exact-match only.
-- Face grouping needs internet for the first model download and has not been validated on real family photos.
+- Face grouping and AI upscaling load bundled models over HTTP, so use the hosted site or a local web server (`python3 -m http.server`), not a raw `file://` open. Face grouping was only tried on a few sample photos.
+- AI upscaling invents plausible detail and is slow on big photos; results are saved to your computer and uploaded as new photos.
 - Last sign-in and storage figures are manual entries.
 - Very large libraries may take a while to hash; use Cancel to stop a scan safely.

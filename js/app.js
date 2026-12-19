@@ -25,13 +25,13 @@ const DB = {
   async get(k) { const db = await this.open(); return new Promise((res, rej) => { const q = db.transaction("kv").objectStore("kv").get(k); q.onsuccess = () => res(q.result); q.onerror = () => rej(q.error); }); },
   async set(k, v) { const db = await this.open(); return new Promise((res, rej) => { const t = db.transaction("kv", "readwrite"); t.objectStore("kv").put(v, k); t.oncomplete = res; t.onerror = () => rej(t.error); }); }
 };
-let state = { accounts: [], people: {}, opts: { similar: true, faces: false, add: false, thumbs: true }, done: {}, routine: {} };
+let state = { accounts: [], people: {}, opts: { similar: true, faces: false, add: false, thumbs: true }, done: {}, routine: {}, upQueue: {} };
 let saveT;
 const save = () => { if (state.demo) return; clearTimeout(saveT); saveT = setTimeout(() => DB.set("state", state).catch(e => toast("Could not save: " + e)), 250); };
 const saveNow = () => { clearTimeout(saveT); return state.demo ? Promise.resolve() : DB.set("state", state); };
 async function init() {
   try { const s = await DB.get("state"); if (s) state = Object.assign(state, s); else migrateV1(); } catch (e) { toast("Saved data unavailable: " + e); }
-  state.opts ||= { similar: true, faces: false, add: false }; state.opts.thumbs ??= true; state.people ||= {}; state.done ||= {}; state.routine ||= {};
+  state.opts ||= { similar: true, faces: false, add: false }; state.opts.thumbs ??= true; state.people ||= {}; state.done ||= {}; state.routine ||= {}; state.upQueue ||= {};
   buildNav(); go("overview");
 }
 function migrateV1() { // first prototype stored its index in localStorage
@@ -91,12 +91,13 @@ const ICONS = {
   duplicates: '<rect x="8" y="8" width="12" height="12" rx="2"/><path d="M4 16V6a2 2 0 012-2h10"/>',
   people: '<circle cx="9" cy="8" r="3.5"/><circle cx="17" cy="9" r="2.5"/><path d="M2 20c0-3.5 3-5.5 7-5.5s7 2 7 5.5M16 14.5c3 0 6 1.5 6 4.5"/>',
   consolidate: '<path d="M4 7l8-4 8 4-8 4zM4 12l8 4 8-4M4 17l8 4 8-4"/>',
+  enhance: '<path d="M4 20l6-6M14 4l1.5 3L19 8.5 15.5 10 14 13l-1.5-3L9 8.5 12.5 7zM18 15l.8 1.7L20.5 17.5l-1.7.8L18 20l-.8-1.7L15.5 17.5l1.7-.8z"/>',
   search: '<circle cx="11" cy="11" r="7"/><path d="M21 21l-4.3-4.3"/>',
   cleanup: '<path d="M3 6h18M8 6V4h8v2M6 6l1 14h10l1-14M10 11v5M14 11v5"/>',
   plan: '<rect x="3" y="4" width="18" height="17" rx="2"/><path d="M3 9h18M8 2v4M16 2v4M8 14h3M13 14h3"/>',
   data: '<ellipse cx="12" cy="5" rx="8" ry="3"/><path d="M4 5v14c0 1.7 3.6 3 8 3s8-1.3 8-3V5M4 12c0 1.7 3.6 3 8 3s8-1.3 8-3"/>'
 };
-const VIEWS = [["overview", "Overview"], ["accounts", "Accounts & scan"], ["search", "Search"], ["timeline", "Year × Occasion"], ["duplicates", "Duplicates"], ["cleanup", "Cleanup"], ["plan", "Year plan"], ["people", "People"], ["consolidate", "Consolidate"], ["data", "Backup & data"]];
+const VIEWS = [["overview", "Overview"], ["accounts", "Accounts & scan"], ["search", "Search"], ["timeline", "Year × Occasion"], ["duplicates", "Duplicates"], ["cleanup", "Cleanup"], ["plan", "Year plan"], ["people", "People"], ["enhance", "Upscale"], ["consolidate", "Consolidate"], ["data", "Backup & data"]];
 let view = "overview";
 function buildNav() {
   $("#nav").innerHTML = VIEWS.map(([k, l]) => `<button data-v="${k}"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">${ICONS[k]}</svg>${l}${k === "accounts" ? '<span class="cnt" id="accCnt"></span>' : ""}</button>`).join("");
@@ -106,29 +107,34 @@ function buildNav() {
 const TITLES = {
   overview: ["Overview", "All your Google accounts at a glance"], accounts: ["Accounts & scan", "Add accounts, enter storage and scan Takeout exports"],
   timeline: ["Year × Occasion", "What each account holds, by year and album"], duplicates: ["Duplicates", "Exact and visually similar copies across all accounts"],
-  people: ["People", "Group photos by the faces in them (experimental)"], consolidate: ["Consolidate", "Plan a single, organised, de-duplicated library"],
+  people: ["People", "Follow each person through the years"], consolidate: ["Consolidate", "Plan a single, organised, de-duplicated library"],
   search: ["Search", "Find any photo or video across every account"], cleanup: ["Cleanup", "Biggest files, screenshots and what-if free space"], plan: ["Year plan", "Which years should live in which account"],
+  enhance: ["Upscale", "Make small or soft photos bigger and crisper"],
   data: ["Backup & data", "Back up, export or clear your saved data"]
 };
-function go(v) {
+function go(v, focus) {
   view = v;
   document.querySelectorAll("#nav button").forEach(b => b.classList.toggle("on", b.dataset.v === v));
   $("#vt").textContent = TITLES[v][0]; $("#vs").textContent = TITLES[v][1];
   const c = $("#accCnt"); if (c) c.textContent = state.accounts.length || "";
   render();
+  if (focus) setTimeout(() => { const t = document.getElementById(focus); if (t) { t.scrollIntoView({ behavior: "smooth", block: "center" }); t.classList.add("flash"); setTimeout(() => t.classList.remove("flash"), 2600); } }, 60);
+  else scrollTo(0, 0);
 }
-function render() { const bn = $("#demoBar"); if (bn) bn.remove(); if (state.demo) { const d = document.createElement("div"); d.id = "demoBar"; d.className = "alert info"; d.style.margin = "0 28px"; d.innerHTML = '<span><b>Demo mode.</b> Everything below is made-up sample data. <a href="#" id="exitDemo">Exit demo</a> and add your own accounts.</span>'; $(".top").after(d); $("#exitDemo").onclick = e => { e.preventDefault(); exitDemo(); }; } ({ overview: rOverview, accounts: rAccounts, timeline: rTimeline, duplicates: rDuplicates, people: rPeople, consolidate: rConsolidate, data: rData, search: rSearch, cleanup: rCleanup, plan: rPlan })[view](); const c = $("#accCnt"); if (c) c.textContent = state.accounts.length || ""; }
+document.addEventListener("click", e => { const a = e.target.closest("[data-go]"); if (a) { e.preventDefault(); go(a.dataset.go, a.dataset.focus); } });
+const goLink = (v, focus, text) => `<a href="#" data-go="${v}"${focus ? ` data-focus="${focus}"` : ""}>${text}</a>`;
+function render() { const bn = $("#demoBar"); if (bn) bn.remove(); if (state.demo) { const d = document.createElement("div"); d.id = "demoBar"; d.className = "alert info"; d.style.margin = "0 28px"; d.innerHTML = '<span><b>Demo mode.</b> Everything below is made-up sample data. <a href="#" id="exitDemo">Exit demo</a> and add your own accounts.</span>'; $(".top").after(d); $("#exitDemo").onclick = e => { e.preventDefault(); exitDemo(); }; } ({ overview: rOverview, accounts: rAccounts, timeline: rTimeline, duplicates: rDuplicates, people: rPeople, consolidate: rConsolidate, data: rData, search: rSearch, cleanup: rCleanup, plan: rPlan, enhance: rEnhance })[view](); const c = $("#accCnt"); if (c) c.textContent = state.accounts.length || ""; }
 function demoState() {
   let seed = 7; const rnd = () => (seed = (seed * 1664525 + 1013904223) >>> 0) / 4294967296, ri = (a, b) => a + Math.floor(rnd() * (b - a + 1));
   const day = 864e5, now = Date.now(), ago = d => new Date(now - d * day).toISOString().slice(0, 10);
   const defs = [["priya.family@gmail.com", 100, 71.4, 10, 2009, 2026, 2600], ["amma.photos@gmail.com", 15, 14.6, 40, 2012, 2022, 1500], ["appa.kulkarni@gmail.com", 15, 9.8, 300, 2010, 2019, 1100], ["srinu.k@gmail.com", 15, 13.9, 700, 2011, 2024, 1900], ["kids.moments@gmail.com", 30, 22.1, 60, 2018, 2026, 1700]];
   const occ = { 0: ["Diwali", "Goa Trip 2019", "Wedding Anniversary", "Ooty Summer", "Birthday Party"], 1: ["Ganesh Chaturthi", "Temple Visit", "Family Reunion"], 2: ["Retirement Party", "Kashi Yatra", "Garden"], 3: ["Office Offsite", "Europe Trip", "Road Trip", "Diwali"], 4: ["School Annual Day", "Beach Holiday", "Birthday Party", "Science Fair"] };
   const hx = () => { let v = 0n; for (let i = 0; i < 4; i++) v = (v << 16n) | BigInt(ri(0, 65535)); return v.toString(16).padStart(16, "0"); };
-  const accounts = defs.map((d, ai) => ({ id: "demo" + ai, name: d[0], totalGB: d[1], usedGB: d[2], lastLogin: ago(d[3]), files: [], scannedAt: now - ri(1, 6) * day }));
+  const accounts = defs.map((d, ai) => ({ id: "demo" + ai, name: d[0], totalGB: d[1], usedGB: d[2], lastLogin: ago(d[3]), files: [], scannedAt: now - ri(1, 6) * day, analysis: 2 }));
   const all = [];
   accounts.forEach((a, ai) => { const [, , , , y0, y1, n] = defs[ai];
     for (let i = 0; i < n; i++) { const y = ri(y0, y1), vid = rnd() < 0.08, t = new Date(y, ri(0, 11), ri(1, 28), ri(8, 20)).getTime(), album = rnd() < 0.45 ? occ[ai][ri(0, occ[ai].length - 1)] + (rnd() < .5 ? " " + y : "") : "";
-      const h = "d" + ai + "x" + i + "-" + ri(1e6, 9e6), f = { n: (vid ? "VID_" : "IMG_") + (20000 + i) + (vid ? ".mp4" : ".jpg"), s: vid ? ri(8, 90) * 1e6 : ri(1, 6) * 1e6, t, y, o: album, h, ph: vid ? "" : hx(), k: vid ? "v" : "p", p: "demo/" + i, src: "meta", th: vid ? "" : "data:image/svg+xml," + encodeURIComponent(`<svg xmlns="http://www.w3.org/2000/svg" width="64" height="48"><defs><linearGradient id="g" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="hsl(${ri(0, 360)},65%,62%)"/><stop offset="1" stop-color="hsl(${ri(0, 360)},60%,42%)"/></linearGradient></defs><rect width="64" height="48" fill="url(#g)"/><circle cx="${ri(14, 50)}" cy="${ri(10, 36)}" r="${ri(5, 11)}" fill="rgba(255,255,255,.55)"/></svg>`) };
+      const h = "d" + ai + "x" + i + "-" + ri(1e6, 9e6), f = { n: (vid ? "VID_" : "IMG_") + (20000 + i) + (vid ? ".mp4" : ".jpg"), s: vid ? ri(8, 90) * 1e6 : ri(1, 6) * 1e6, t, y, o: album, h, ph: vid ? "" : hx(), k: vid ? "v" : "p", p: "demo/" + i, src: "meta", bl: vid ? undefined : (rnd() < 0.06 ? Math.round(rnd() * 25 * 10) / 10 : Math.round((40 + rnd() * 260) * 10) / 10), th: vid ? "" : "data:image/svg+xml," + encodeURIComponent(`<svg xmlns="http://www.w3.org/2000/svg" width="64" height="48"><defs><linearGradient id="g" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="hsl(${ri(0, 360)},65%,62%)"/><stop offset="1" stop-color="hsl(${ri(0, 360)},60%,42%)"/></linearGradient></defs><rect width="64" height="48" fill="url(#g)"/><circle cx="${ri(14, 50)}" cy="${ri(10, 36)}" r="${ri(5, 11)}" fill="rgba(255,255,255,.55)"/></svg>`) };
       a.files.push(f); all.push([ai, f]); } });
   // copies of the primary account's photos inside other accounts, and a few look-alikes
   const prim = all.filter(([ai]) => ai === 0);
@@ -157,13 +163,14 @@ function rOverview() {
     if (pct >= 95) al.push(["bad", `<b>${esc(a.name)}</b> is ${pct.toFixed(0)}% full – only ${(a.totalGB - a.usedGB).toFixed(1)} GB left.`]);
     else if (pct >= 80) al.push(["warn", `<b>${esc(a.name)}</b> is ${pct.toFixed(0)}% full.`]);
     if (li.days != null && li.days > 540) al.push(["bad", `<b>${esc(a.name)}</b> last signed in ${li.label}. Google may delete the content of accounts inactive for 2 years – sign in soon.`]);
-    else if (li.days == null) al.push(["info", `Set the last sign-in date for <b>${esc(a.name)}</b> in Accounts to track inactivity risk.`]);
-    if (!a.files.length) al.push(["info", `<b>${esc(a.name)}</b> has not been scanned yet.`]);
+    else if (li.days == null) al.push(["info", `Set the last sign-in date for <b>${esc(a.name)}</b> to track inactivity risk – ${goLink("accounts", "row-" + a.id, "open this account")}.`]);
+    if (!a.files.length) al.push(["info", `<b>${esc(a.name)}</b> has not been scanned yet – ${goLink("accounts", "row-" + a.id, "scan it now")}.`]);
+    else if (a.analysis !== 2 && !state.demo) al.push(["info", `<b>${esc(a.name)}</b> was scanned with an older version – rescan to enable blur detection, thumbnails and similar-photo matching: ${goLink("accounts", "row-" + a.id, "rescan")}.`]);
   });
   if (!state.demo) {
     const stale = A.filter(a => a.files.length && Date.now() - a.scannedAt > 180 * 864e5);
-    if (stale.length) al.push(["info", `${stale.map(a => `<b>${esc(a.name)}</b>`).join(", ")} ${stale.length > 1 ? "were" : "was"} last scanned over 6 months ago – request a fresh Takeout and rescan to pick up new photos.`]);
-    if (A.some(a => a.files.length) && (!state.lastBackup || Date.now() - state.lastBackup > 30 * 864e5)) al.push(["warn", `No backup in the last 30 days. Your index lives only in this browser – <a href="#" onclick="go('data');return false">save a backup</a>.`]);
+    if (stale.length) al.push(["info", `${stale.map(a => `<b>${esc(a.name)}</b>`).join(", ")} ${stale.length > 1 ? "were" : "was"} last scanned over 6 months ago – request a fresh Takeout and ${goLink("accounts", "row-" + stale[0].id, "rescan")} to pick up new photos.`]);
+    if (A.some(a => a.files.length) && (!state.lastBackup || Date.now() - state.lastBackup > 30 * 864e5)) al.push(["warn", `No backup in the last 30 days. Your index lives only in this browser – ${goLink("data", "bSave", "save a backup")}.`]);
   }
   if (d.cross) al.push(["warn", `${num(d.cross)} ${d.cross === 1 ? "photo exists" : "photos exist"} in more than one account. Deleting extras frees ${fmtBytes(d.wasted)}.`]);
   el.innerHTML = `
@@ -215,8 +222,8 @@ function rAccounts() {
     <div class="row"><input type="text" id="accName" placeholder="name@gmail.com" size="32"><button class="btn" id="addAcc">Add account</button></div></div>
   <div class="card"><h2>Scan options</h2>
     <div class="row" style="gap:22px">
-      <label><input type="checkbox" id="oSim" ${state.opts.similar ? "checked" : ""}> Find visually similar photos (slower)</label>
-      <label><input type="checkbox" id="oFace" ${state.opts.faces ? "checked" : ""}> Detect faces (experimental – downloads ~7 MB of models)</label>
+      <label id="oSimL"><input type="checkbox" id="oSim" ${state.opts.similar ? "checked" : ""}> Find visually similar photos (slower)</label>
+      <label id="oFaceL"><input type="checkbox" id="oFace" ${state.opts.faces ? "checked" : ""}> Detect faces (for the People page; loads ~7 MB of bundled models, needs the hosted site)</label>
       <label><input type="checkbox" id="oThumb" ${state.opts.thumbs ? "checked" : ""}> Store small thumbnails (uses more browser storage)</label>
       <label><input type="checkbox" id="oAdd" ${state.opts.add ? "checked" : ""}> Add to existing index instead of replacing</label></div></div>
   <div class="card" id="nineCard"><h2>Pull storage from 9Drive <span class="pill mute">optional</span></h2>
@@ -234,7 +241,7 @@ function rAccounts() {
   <div class="card"><h2>Your accounts</h2>
     <p class="sub">Google does not let this page read storage quota or last sign-in itself, so enter them by hand, or import quotas from 9Drive above (see <a href="https://one.google.com/storage" target="_blank" rel="noopener">Google One storage</a> and <i>Security → Your devices</i> in your Google account).
     Then scan the unzipped Takeout <b>folder</b> or the Takeout <b>.zip</b> files directly.</p>
-    ${A.length ? `<div style="overflow:auto"><table><thead><tr><th>Account</th><th class="n">Total GB</th><th class="n">Used GB</th><th>Last sign-in</th><th class="n">Indexed</th><th></th></tr></thead><tbody>${A.map((a, i) => `<tr>
+    ${A.length ? `<div style="overflow:auto"><table><thead><tr><th>Account</th><th class="n">Total GB</th><th class="n">Used GB</th><th>Last sign-in</th><th class="n">Indexed</th><th></th></tr></thead><tbody>${A.map((a, i) => `<tr id="row-${a.id}">
       <td><span class="avatar" style="--c:${color(i)};display:inline-grid;width:24px;height:24px;font-size:12px;vertical-align:middle">${esc(a.name[0] || "?").toUpperCase()}</span> <b>${esc(a.name)}</b>${a.storageSrc ? `<div class="mute" style="font-size:12px">storage from 9Drive · ${new Date(a.storageSrc.at).toLocaleString()}</div>` : ""}</td>
       <td class="n"><input type="number" min="1" value="${a.totalGB}" data-id="${a.id}" data-k="totalGB" style="width:80px"></td>
       <td class="n"><input type="number" min="0" step="0.1" value="${a.usedGB}" data-id="${a.id}" data-k="usedGB" style="width:80px"></td>
@@ -367,30 +374,36 @@ async function digest(blob) {
   return { h: s + "-" + blob.size, buf };
 }
 async function bitmapOf(blob, w, h) { return createImageBitmap(blob, { resizeWidth: w, resizeHeight: h, resizeQuality: "high" }); }
-async function analyze(blob, wantThumb) { // 64-bit difference hash (robust to resize/recompression) + small thumbnail
-  const bm = await createImageBitmap(blob, { resizeWidth: 96, resizeQuality: "high" }), c = new OffscreenCanvas(9, 8), x = c.getContext("2d", { willReadFrequently: true });
+async function analyze(blob, wantThumb) { // difference hash + sharpness score + small thumbnail, from one decode
+  const bm = await createImageBitmap(blob, { resizeWidth: 256, resizeQuality: "high" }), W = bm.width, H = bm.height;
+  const c = new OffscreenCanvas(9, 8), x = c.getContext("2d", { willReadFrequently: true });
   x.imageSmoothingQuality = "high"; x.drawImage(bm, 0, 0, 9, 8);
   const px = x.getImageData(0, 0, 9, 8).data, g = i => 0.299 * px[i * 4] + 0.587 * px[i * 4 + 1] + 0.114 * px[i * 4 + 2];
   let v = 0n; for (let r = 0; r < 8; r++) for (let q = 0; q < 8; q++) v = (v << 1n) | (g(r * 9 + q) > g(r * 9 + q + 1) ? 1n : 0n);
+  // sharpness: variance of the Laplacian on the 256px-wide grayscale (low = blurry)
+  const bc = new OffscreenCanvas(W, H), bx = bc.getContext("2d", { willReadFrequently: true }); bx.drawImage(bm, 0, 0);
+  const d = bx.getImageData(0, 0, W, H).data, gr = new Float32Array(W * H); for (let i = 0; i < W * H; i++) gr[i] = 0.299 * d[i * 4] + 0.587 * d[i * 4 + 1] + 0.114 * d[i * 4 + 2];
+  let sum = 0, sq = 0, n = 0; for (let y = 1; y < H - 1; y++) for (let xx = 1; xx < W - 1; xx++) { const k = y * W + xx, l = 4 * gr[k] - gr[k - 1] - gr[k + 1] - gr[k - W] - gr[k + W]; sum += l; sq += l * l; n++; }
+  const bl = n ? Math.round((sq / n - (sum / n) ** 2) * 10) / 10 : null;
   let th = "";
-  if (wantThumb) { const t = new OffscreenCanvas(bm.width, bm.height); t.getContext("2d").drawImage(bm, 0, 0); const b = await t.convertToBlob({ type: "image/jpeg", quality: 0.6 }); th = await new Promise(r => { const fr = new FileReader(); fr.onload = () => r(fr.result); fr.readAsDataURL(b); }); }
-  bm.close(); return { ph: v.toString(16).padStart(16, "0"), th };
+  if (wantThumb) { const tw = 96, tc = new OffscreenCanvas(tw, Math.max(1, Math.round(H * tw / W))), tx = tc.getContext("2d"); tx.imageSmoothingQuality = "high"; tx.drawImage(bm, 0, 0, tc.width, tc.height); const b = await tc.convertToBlob({ type: "image/jpeg", quality: 0.6 }); th = await new Promise(r => { const fr = new FileReader(); fr.onload = () => r(fr.result); fr.readAsDataURL(b); }); }
+  bm.close(); return { ph: v.toString(16).padStart(16, "0"), th, bl };
 }
 
 /* ============ faces (optional, loaded on demand) ============ */
-const FACE_CDN = "https://cdn.jsdelivr.net/npm/@vladmandic/face-api@1.7.13/";
+const FACE_DIR = "vendor/";
 let facePromise = null;
 function loadFaceApi() {
   return facePromise ||= new Promise((res, rej) => {
-    const s = document.createElement("script"); s.src = FACE_CDN + "dist/face-api.js";
-    s.onload = async () => { try { const M = FACE_CDN + "model/"; await faceapi.nets.tinyFaceDetector.loadFromUri(M); await faceapi.nets.faceLandmark68Net.loadFromUri(M); await faceapi.nets.faceRecognitionNet.loadFromUri(M); res(faceapi); } catch (e) { rej(e); } };
-    s.onerror = () => rej(new Error("could not download face models (needs internet)")); document.head.appendChild(s);
+    const s = document.createElement("script"); s.src = FACE_DIR + "face-api.js";
+    s.onload = async () => { try { const M = FACE_DIR + "models/face/"; await faceapi.nets.tinyFaceDetector.loadFromUri(M); await faceapi.nets.faceLandmark68Net.loadFromUri(M); await faceapi.nets.faceRecognitionNet.loadFromUri(M); res(faceapi); } catch (e) { rej(e); } };
+    s.onerror = () => rej(new Error("face models could not be loaded – open the hosted site (or run a local web server) instead of the raw file")); document.head.appendChild(s);
   });
 }
 const q8 = d => { let s = ""; for (const v of d) s += String.fromCharCode(Math.max(0, Math.min(255, Math.round(v * 200) + 128))); return btoa(s); };
 const dq8 = b => { const s = atob(b), o = new Float32Array(s.length); for (let i = 0; i < s.length; i++) o[i] = (s.charCodeAt(i) - 128) / 200; return o; };
 async function detectFaces(blob) {
-  const fa = await loadFaceApi(), bm = await bitmapOf(blob, 640, 480), c = document.createElement("canvas"); c.width = bm.width; c.height = bm.height; c.getContext("2d").drawImage(bm, 0, 0);
+  const fa = await loadFaceApi(), bm = await createImageBitmap(blob, { resizeWidth: 640, resizeQuality: "high" }), c = document.createElement("canvas"); c.width = bm.width; c.height = bm.height; c.getContext("2d").drawImage(bm, 0, 0);
   const rs = await fa.detectAllFaces(c, new fa.TinyFaceDetectorOptions({ inputSize: 416, scoreThreshold: 0.5 })).withFaceLandmarks().withFaceDescriptors(), out = [];
   for (const r of rs.slice(0, 6)) {
     const b = r.detection.box, t = document.createElement("canvas"); t.width = t.height = 48;
@@ -428,14 +441,14 @@ async function scan(accId, entries) {
         const e = media[next++];
         try {
           const blob = await e.blob(), { h, buf } = await digest(blob), img = DECODABLE.test(e.name) && blob.size < 40e6;
-          const view_ = buf ? new Blob([buf]) : blob; let ph = "", th = "", faces;
-          if ((state.opts.similar || state.opts.thumbs) && img) try { const r = await analyze(view_, state.opts.thumbs); if (state.opts.similar) ph = r.ph; th = r.th; } catch (x) { }
+          const view_ = buf ? new Blob([buf]) : blob; let ph = "", th = "", bl = null, faces;
+          if (img) try { const r = await analyze(view_, state.opts.thumbs); if (state.opts.similar) ph = r.ph; th = r.th; bl = r.bl; } catch (x) { }
           if (useFaces && !faceErr && img) try { faces = await detectFaces(view_); } catch (x) { faceErr = true; toast("Face detection failed: " + x.message); }
           const k1 = e.dir + "/" + e.name, k2 = e.dir + "/" + e.name.replace(/-edited(?=\.[^.]+$)/i, "");
           let t = ts.get(k1) ?? ts.get(k2), src = t ? "meta" : "";
           if (!t) { t = dateFromName(e.name); src = t ? "name" : ""; } if (!t) { t = e.mtime; src = "mtime"; }
           const f = { n: e.name, s: e.size || blob.size, t, y: new Date(t).getFullYear(), o: occasionOf(e.dir), h, ph, k: VIDEO.test(e.name) ? "v" : "p", p: e.path, src };
-          if (th) f.th = th; if (faces && faces.length) f.f = faces; out.push(f);
+          if (th) f.th = th; if (bl != null) f.bl = bl; if (faces && faces.length) f.f = faces; out.push(f);
         } catch (x) { out.push({ n: e.name, s: e.size || 0, t: e.mtime, y: new Date(e.mtime).getFullYear(), o: occasionOf(e.dir), h: "err-" + e.path, ph: "", k: VIDEO.test(e.name) ? "v" : "p", p: e.path, src: "mtime" }); }
         done++; if (done % 10 === 0 || done === media.length) { jobUpdate(`${num(done)} / ${num(media.length)} files processed`, done / media.length * 100); await new Promise(r => setTimeout(r)); }
       }
@@ -445,7 +458,7 @@ async function scan(accId, entries) {
     if (!state.opts.add && acc.files.length) { const prev = new Set(acc.files.map(f => f.h)), now_ = new Set(out.map(f => f.h)); let added = 0, removed = 0; now_.forEach(h => { if (!prev.has(h)) added++; }); prev.forEach(h => { if (!now_.has(h)) removed++; }); acc.lastDiff = { added, removed, at: Date.now() }; }
     acc.files = state.opts.add ? acc.files.filter(o => !out.some(n => n.p === o.p)).concat(out) : out;
     if (!acc.usedGB) acc.usedGB = +(acc.files.reduce((s, f) => s + f.s, 0) / 1e9).toFixed(1);
-    acc.scannedAt = Date.now(); job = null; _dc = null; await saveNow().catch(e => toast("Index too large to save: " + e)); toast(`Indexed ${num(out.length)} files for ${acc.name}`);
+    acc.scannedAt = Date.now(); acc.analysis = 2; job = null; _dc = null; await saveNow().catch(e => toast("Index too large to save: " + e)); toast(`Indexed ${num(out.length)} files for ${acc.name}`);
   } catch (e) { job = null; toast(e.message === "cancelled" ? "Scan cancelled – nothing changed." : "Scan failed: " + e.message); }
   render();
 }
@@ -480,7 +493,7 @@ function rDuplicates() {
   const shown = src.filter(g => mine(g).length && (!dupHide || mine(g).some(e => !isDone(e.acc, e.f))));
   let h = `<div class="seg"><button data-m="exact" class="${dupMode === "exact" ? "on" : ""}">Exact copies (${num(d.groups.length)})</button><button data-m="similar" class="${dupMode === "similar" ? "on" : ""}">Similar photos${sm ? " (" + num(sm.groups.length) + ")" : ""}</button></div>`;
   const row = (e, keep) => { const dn_ = !keep && isDone(e.acc, e.f); return `<tr class="${dn_ ? "doneRow" : ""}"><td style="width:34px">${keep ? "" : doneBox(e.acc, e.f)}</td><td style="width:56px">${thumbImg(e.f)}</td><td style="width:60px">${keep ? '<span class="keep">KEEP</span>' : '<span class="mute">extra</span>'}</td><td>${esc(e.acc.name)}</td><td>${e.f.o ? esc(e.f.o) : '<span class="mute">no album</span>'}</td><td>${fmtDay(e.f.t)}</td><td class="n">${fmtBytes(e.f.s)}</td><td class="mute">${esc(e.f.n)}</td><td><a href="${gpSearch(e.acc, e.f)}" target="_blank" rel="noopener" title="Search this file name in Google Photos">find</a></td></tr>`; };
-  if (dupMode === "similar" && !sm) h += '<div class="card empty">Enable "Find visually similar photos" in Accounts & scan and rescan.</div>';
+  if (dupMode === "similar" && !sm) h += '<div class="card empty">Similar-photo matching is off or has not been computed. ${goLink("accounts", "oSimL", "Turn on “Find visually similar photos”")}, then rescan an account.</div>';
   else {
     h += `<div class="card"><p style="margin:0 0 10px">${dupMode === "exact" ? `<b>${num(d.groups.length)}</b> groups · <b>${num(d.cross)}</b> span several accounts · reclaimable <b>${fmtBytes(d.wasted)}</b>` : `<b>${num(sm.groups.length)}</b> groups of look-alikes (resized, re-compressed or lightly edited) · potential saving <b>${fmtBytes(sm.wasted)}</b>. The largest file is the suggested keeper – review before deleting. Videos and HEIC photos are not compared.`}</p>
       <div class="row"><select id="dA">${accOptions(dupAcc, true)}</select><label><input type="checkbox" id="dH" ${dupHide ? "checked" : ""}> Hide finished groups</label><span class="pill ${dn === tot && tot ? "ok" : "mute"}">${num(dn)} of ${num(tot)} extras removed · ${fmtBytes(db)} of ${fmtBytes(tb)}</span></div>
@@ -496,19 +509,42 @@ function rDuplicates() {
 }
 
 /* ============ People ============ */
+let _pc = null, personSel = null;
+function peopleData() {
+  const key = sig() + "|faces"; let cl;
+  if (_pc && _pc.key === key) cl = _pc.cl;
+  else {
+    const faces = []; state.accounts.forEach(a => a.files.forEach(f => (f.f || []).forEach((x, i) => faces.push({ a, f, i, key: f.h + "#" + i, v: x }))));
+    cl = []; for (const x of faces) { x.d = dq8(x.v.d); let best = null, bd = 0.5; for (const c of cl) { const r = c[0].d; let t = 0; for (let k = 0; k < 128; k++) { const u = r[k] - x.d[k]; t += u * u; } t = Math.sqrt(t); if (t < bd) { bd = t; best = c; } } best ? best.push(x) : cl.push([x]); }
+    _pc = { key, cl };
+  }
+  const byName = new Map(), people = [];
+  for (const c of cl) { const nm = c.map(x => state.people[x.key]).find(Boolean) || ""; if (nm) { const p = byName.get(nm.toLowerCase()); if (p) { p.faces = p.faces.concat(c); p.keys.push(c[0].key); continue; } const np = { id: c[0].key, name: nm, faces: c.slice(), keys: [c[0].key] }; byName.set(nm.toLowerCase(), np); people.push(np); } else people.push({ id: c[0].key, name: "", faces: c.slice(), keys: [c[0].key] }); }
+  people.sort((a, b) => b.faces.length - a.faces.length); return { people, total: cl.reduce((s, c) => s + c.length, 0), clusters: cl.length };
+}
 function rPeople() {
-  const el = $("#view"), faces = [];
-  state.accounts.forEach(a => a.files.forEach(f => (f.f || []).forEach((x, i) => faces.push({ a, f, i, key: f.h + "#" + i, v: x }))));
-  if (!faces.length) { el.innerHTML = `<div class="card empty"><h3>No faces indexed</h3><p>Tick <b>Detect faces</b> in Accounts & scan, then rescan an account. Face models are downloaded once from a CDN (internet needed); recognition itself runs on your device.<br><br><b>Experimental:</b> accuracy depends on photo quality, and large libraries scan slowly.</p></div>`; return; }
-  const cl = []; // greedy clustering on 128-d descriptors
-  for (const x of faces) { x.d = dq8(x.v.d); let best = null, bd = 0.5; for (const c of cl) { const r = c[0].d; let s = 0; for (let k = 0; k < 128; k++) { const t = r[k] - x.d[k]; s += t * t; } s = Math.sqrt(s); if (s < bd) { bd = s; best = c; } } best ? best.push(x) : cl.push([x]); }
-  cl.sort((a, b) => b.length - a.length);
-  el.innerHTML = `<div class="card"><h2>${num(cl.length)} people groups from ${num(faces.length)} faces</h2><p class="sub">Name a group to label it. Groups are suggestions – similar-looking people can merge.</p>
-   <div class="people">${cl.slice(0, 60).map((c, i) => { const ac = [...new Set(c.map(x => x.a.name))], ys = c.map(x => x.f.y); const nm = (c.map(x => state.people[x.key]).find(Boolean)) || ""; return `<div class="person" data-i="${i}" style="cursor:pointer"><img src="${c[0].v.th}" alt=""><input type="text" placeholder="Name…" value="${esc(nm)}" data-k="${esc(c[0].key)}"><div class="mute" style="font-size:12px;margin-top:4px">${num(c.length)} photos · ${Math.min(...ys)}–${Math.max(...ys)}<br>${ac.length} account${ac.length > 1 ? "s" : ""}</div></div>`; }).join("")}</div></div>`;
-  el.querySelectorAll("input[data-k]").forEach(i => i.onchange = () => { state.people[i.dataset.k] = i.value.trim(); save(); });
-  el.querySelectorAll(".person img").forEach(im => im.onclick = () => { const c = cl[+im.closest(".person").dataset.i], ys = {}, al = {}; c.forEach(x => { ys[x.f.y] = (ys[x.f.y] || 0) + 1; if (x.f.o) al[x.f.o] = (al[x.f.o] || 0) + 1; });
-    let box = $("#pdetail"); if (!box) { box = document.createElement("div"); box.id = "pdetail"; box.className = "card"; el.appendChild(box); }
-    box.innerHTML = `<h2>Timeline</h2><p class="sub">Photos per year</p><div class="row">${Object.keys(ys).sort().map(y => `<span class="tag">${y}: ${ys[y]}</span>`).join("")}</div><p class="sub" style="margin-top:12px">Top occasions</p><div>${Object.entries(al).sort((a, b) => b[1] - a[1]).slice(0, 12).map(([o, n]) => `<span class="tag">${esc(o)} (${n})</span>`).join("") || '<span class="mute">no albums</span>'}</div>`; box.scrollIntoView({ behavior: "smooth" }); });
+  const el = $("#view"); const D = peopleData();
+  if (!D.total) { el.innerHTML = `<div class="card empty"><h3>No faces indexed yet</h3><p>${goLink("accounts", "oFaceL", "Turn on “Detect faces”")} in the scan options, then rescan an account. Face recognition runs on your device using models bundled with the site, so it needs the hosted site (or a local web server) rather than the raw file.<br><br>Accuracy depends on photo quality, and scanning is slower with faces on.</p></div>`; return; }
+  const p = personSel && D.people.find(x => x.id === personSel);
+  if (p) { rPerson(p); return; }
+  el.innerHTML = `<div class="card"><h2>${num(D.people.length)} people from ${num(D.total)} faces</h2><p class="sub">Click a person to see their timeline. Name a person to label them – give two groups the same name to merge them (the same person at different ages is often split).</p>
+   <div class="people">${D.people.slice(0, 80).map(p => { const ys = p.faces.map(x => x.f.y); return `<div class="person" data-id="${esc(p.id)}" style="cursor:pointer"><img src="${p.faces[0].v.th}" alt=""><input type="text" placeholder="Name…" value="${esc(p.name)}" data-keys="${esc(p.keys.join("\n"))}"><div class="mute" style="font-size:12px;margin-top:4px">${num(p.faces.length)} photos · ${Math.min(...ys)}–${Math.max(...ys)}</div></div>`; }).join("")}</div></div>`;
+  el.querySelectorAll(".person").forEach(c => c.onclick = e => { if (e.target.tagName === "INPUT") return; personSel = c.dataset.id; rPeople(); scrollTo(0, 0); });
+  el.querySelectorAll("input[data-keys]").forEach(i => { i.onclick = e => e.stopPropagation(); i.onchange = () => { i.dataset.keys.split("\n").forEach(k => { state.people[k] = i.value.trim(); }); save(); rPeople(); }; });
+}
+function rPerson(p) {
+  const el = $("#view"), ys = {}, al = {}, ac = {}, rep_ = {}; p.faces.forEach(x => { ys[x.f.y] = (ys[x.f.y] || 0) + 1; if (x.f.o) al[x.f.o] = (al[x.f.o] || 0) + 1; ac[x.a.name] = (ac[x.a.name] || 0) + 1; if (!rep_[x.f.y]) rep_[x.f.y] = x; });
+  const years = Object.keys(ys).map(Number).sort((a, b) => a - b), all = []; for (let y = years[0]; y <= years[years.length - 1]; y++) all.push(y);
+  const mx = Math.max(...Object.values(ys)), files = new Map(); p.faces.forEach(x => files.set(x.a.id + x.f.h, x)); const list = [...files.values()].sort((a, b) => a.f.t - b.f.t);
+  el.innerHTML = `<div class="row" style="margin-bottom:12px"><button class="btn ghost" id="pBack">← All people</button></div>
+  <div class="card"><div class="row" style="gap:18px"><img src="${p.faces[0].v.th}" style="width:88px;height:88px;border-radius:50%;object-fit:cover" alt=""><div><h2 style="font-size:20px">${esc(p.name || "Unnamed person")}</h2><div class="mute">${num(files.size)} photos · first seen <b>${years[0]}</b> · last seen <b>${years[years.length - 1]}</b> · ${Object.keys(ac).length} account${Object.keys(ac).length > 1 ? "s" : ""}</div>
+    <div class="row" style="margin-top:8px"><input type="text" id="pName" placeholder="Name this person…" value="${esc(p.name)}"><button class="btn sm" id="pSave">Save name</button></div></div></div></div>
+  <div class="card"><h2>Through the years</h2><p class="sub">One face per year, and how many photos each year</p>
+    <div class="bars">${all.map(y => `<div class="barc"><span>${ys[y] || ""}</span><div class="bar" style="height:${ys[y] ? Math.max(4, ys[y] / mx * 100) : 0}px"></div>${rep_[y] ? `<img src="${rep_[y].v.th}" alt="">` : '<div class="noface"></div>'}<i>${y}</i></div>`).join("")}</div></div>
+  <div class="card"><h2>Occasions & accounts</h2><div>${Object.entries(al).sort((a, b) => b[1] - a[1]).slice(0, 30).map(([o, n]) => `<span class="tag">${esc(o)} (${n})</span>`).join("") || '<span class="mute">no albums</span>'}</div><div style="margin-top:10px">${Object.entries(ac).map(([a, n]) => `<span class="pill mute" style="margin-right:6px">${esc(a)}: ${num(n)}</span>`).join("")}</div></div>
+  <div class="card"><h2>Photos (oldest first)</h2><div style="overflow:auto"><table><thead><tr><th>Date</th><th>File</th><th>Album</th><th>Account</th><th></th></tr></thead><tbody>${list.slice(0, 150).map(x => `<tr><td>${fmtDay(x.f.t)}</td><td>${esc(x.f.n)}</td><td>${x.f.o ? esc(x.f.o) : '<span class="mute">–</span>'}</td><td>${esc(x.a.name)}</td><td><a href="${gpSearch(x.a, x.f)}" target="_blank" rel="noopener">find</a></td></tr>`).join("")}</tbody></table></div>${list.length > 150 ? `<p class="mute">Showing the first 150 of ${num(list.length)}.</p>` : ""}</div>`;
+  $("#pBack").onclick = () => { personSel = null; rPeople(); };
+  $("#pSave").onclick = () => { p.keys.forEach(k => state.people[k] = $("#pName").value.trim()); save(); rPerson({ ...p, name: $("#pName").value.trim() }); toast("Saved"); };
 }
 
 /* ============ Consolidate ============ */

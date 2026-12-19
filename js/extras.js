@@ -40,25 +40,36 @@ function searchRun() {
       if (words.length) { const hay = (f.n + " " + f.o).toLowerCase(); if (!words.every(w => hay.includes(w))) continue; } hits.push({ a, f }); } }
   hits.sort((x, y) => y.f.t - x.f.t);
   const bytes = hits.reduce((s, x) => s + x.f.s, 0), res = $("#sRes");
-  res.innerHTML = `<p class="mute" style="margin:0 0 8px"><b>${num(hits.length)}</b> matches · ${fmtBytes(bytes)}${hits.length > sq.lim ? ` · showing ${sq.lim}` : ""}</p>` + (hits.length ? `<div style="overflow:auto"><table><thead><tr><th></th><th>File</th><th>Account</th><th>Album</th><th>Date</th><th class="n">Size</th></tr></thead><tbody>${hits.slice(0, sq.lim).map(({ a, f }) => `<tr><td style="width:56px">${thumbImg(f)}</td><td>${esc(f.n)}</td><td>${esc(a.name)}</td><td>${f.o ? `<span class="tag">${esc(f.o)}</span>` : '<span class="mute">–</span>'}</td><td>${fmtDay(f.t)}</td><td class="n">${fmtBytes(f.s)}</td></tr>`).join("")}</tbody></table></div>${hits.length > sq.lim ? '<button class="btn ghost" id="sMore" style="margin-top:10px">Show more</button>' : ""}` : '<p class="mute">Nothing found.</p>');
+  res.innerHTML = `<p class="mute" style="margin:0 0 8px"><b>${num(hits.length)}</b> matches · ${fmtBytes(bytes)}${hits.length > sq.lim ? ` · showing ${sq.lim}` : ""}</p>` + (hits.length ? `<div style="overflow:auto"><table><thead><tr><th title="Queue for upscaling">⭐</th><th></th><th>File</th><th>Account</th><th>Album</th><th>Date</th><th class="n">Size</th></tr></thead><tbody>${hits.slice(0, sq.lim).map(({ a, f }) => `<tr><td>${f.k === "p" ? qBox(a, f) : ""}</td><td style="width:56px">${thumbImg(f)}</td><td>${esc(f.n)}</td><td>${esc(a.name)}</td><td>${f.o ? `<span class="tag">${esc(f.o)}</span>` : '<span class="mute">–</span>'}</td><td>${fmtDay(f.t)}</td><td class="n">${fmtBytes(f.s)}</td></tr>`).join("")}</tbody></table></div>${hits.length > sq.lim ? '<button class="btn ghost" id="sMore" style="margin-top:10px">Show more</button>' : ""}` : '<p class="mute">Nothing found.</p>');
   const m = $("#sMore"); if (m) m.onclick = () => { sq.lim += 200; searchRun(); };
+  wireQueue(res);
 }
 
 /* ---------- Cleanup: what-if, largest files, screenshots & junk ---------- */
 const JUNK = [[/screen[ _-]?shot|screenshot/i, "Screenshot"], [/screen[ _-]?record/i, "Screen recording"], [/^(img|vid)-\d{8}-wa\d+|whatsapp/i, "WhatsApp"], [/^fb_img|^received_|^image\d*\.(jpe?g|png)$/i, "Forwarded / social"]];
 function junkReason(f) { for (const [re, r] of JUNK) if (re.test(f.n)) return r; if (f.k === "p" && f.s < 30000) return "Tiny image"; return ""; }
 let cuMode = "whatif";
+const BLUR_T = 100;
 function extraKeys() { const s = new Set(); derived().groups.forEach(g => g.slice(1).forEach(e => s.add(e.acc.id + "|" + e.f.p))); return s; }
 function rCleanup() {
   const el = $("#view"), A = state.accounts;
   if (!A.some(a => a.files.length)) { el.innerHTML = emptyState("Scan accounts to find the biggest files and junk."); return; }
   const d = derived(), ex = extraKeys();
-  let h = `<div class="seg"><button data-m="whatif" class="${cuMode === "whatif" ? "on" : ""}">What-if simulator</button><button data-m="big" class="${cuMode === "big" ? "on" : ""}">Largest files</button><button data-m="junk" class="${cuMode === "junk" ? "on" : ""}">Screenshots & junk</button></div>`;
+  let h = `<div class="seg"><button data-m="whatif" class="${cuMode === "whatif" ? "on" : ""}">What-if simulator</button><button data-m="big" class="${cuMode === "big" ? "on" : ""}">Largest files</button><button data-m="junk" class="${cuMode === "junk" ? "on" : ""}">Screenshots & junk</button><button data-m="blur" class="${cuMode === "blur" ? "on" : ""}">Blurry photos</button></div>`;
   if (cuMode === "whatif") {
     const rows = A.map(a => { const dup = d.perAcc[a.id] || 0; let junk = 0, jn = 0; a.files.forEach(f => { if (!ex.has(a.id + "|" + f.p) && junkReason(f)) { junk += f.s; jn++; } });
       const free = Math.max(0, a.totalGB - a.usedGB), f1 = free + dup / GIB, f2 = f1 + junk / GIB;
       return `<tr><td><b>${esc(a.name)}</b></td><td class="n">${free.toFixed(1)} GB</td><td class="n">+${fmtBytes(dup)}</td><td class="n"><b>${f1.toFixed(1)} GB</b></td><td class="n">+${fmtBytes(junk)} <span class="mute">(${num(jn)})</span></td><td class="n"><b>${f2.toFixed(1)} GB</b></td></tr>`; }).join("");
     h += `<div class="card"><h2>What if I clean up?</h2><p class="sub">Free space per account after removing exact duplicates, then screenshots/junk. Nothing is changed – this is a simulation.</p><div style="overflow:auto"><table><thead><tr><th>Account</th><th class="n">Free now</th><th class="n">Exact duplicates</th><th class="n">Free after</th><th class="n">Junk</th><th class="n">Free after both</th></tr></thead><tbody>${rows}</tbody></table></div><p class="mute" style="margin:10px 0 0">Google counts deleted items until you empty the trash (or 60 days pass).</p></div>`;
+  } else if (cuMode === "blur") {
+    const T = state.opts.blurT ?? BLUR_T, scored = [], missing = A.filter(a => a.files.length && a.analysis !== 2);
+    A.forEach(a => a.files.forEach(f => { if (f.k === "p" && f.bl != null && f.s >= 30000) scored.push({ a, f }); }));
+    const hits = scored.filter(x => x.f.bl < T).sort((x, y) => x.f.bl - y.f.bl);
+    if (!scored.length) h += `<div class="card empty"><h3>No sharpness data yet</h3><p>Blur detection measures each photo while scanning. ${missing.length ? "Rescan: " + missing.map(a => goLink("accounts", "row-" + a.id, esc(a.name))).join(", ") : goLink("accounts", "", "Scan an account")} to enable it.</p></div>`;
+    else h += `<div class="card"><h2>Blurry photos</h2><p class="sub">Sharpness is measured on a downsized copy (higher = sharper). It is a guide: smooth subjects such as sky or walls can look "blurry" to a computer and intentionally soft portraits too. Always glance at the preview – the "find" link opens the original in Google Photos.</p>
+      <div class="row" style="gap:16px"><label>Strictness <input type="range" id="blT" min="10" max="200" step="5" value="${T}" style="vertical-align:middle"> <b id="blV">${T}</b></label><span class="pill mute">${num(hits.length)} of ${num(scored.length)} photos below ${T}</span><span class="pill mute">${fmtBytes(hits.reduce((s, x) => s + x.f.s, 0))}</span></div>
+      ${missing.length ? `<p class="mute" style="margin:8px 0 0">Not yet measured (older scan): ${missing.map(a => goLink("accounts", "row-" + a.id, "rescan " + esc(a.name))).join(", ")}</p>` : ""}</div>
+      <div class="card"><div style="overflow:auto"><table><thead><tr><th title="Mark as deleted">✔</th><th title="Queue for upscaling">⭐</th><th>Preview</th><th>File</th><th class="n">Sharpness</th><th>Account</th><th>Date</th><th class="n">Size</th><th></th></tr></thead><tbody>${hits.slice(0, 150).map(({ a, f }) => `<tr class="${isDone(a, f) ? "doneRow" : ""}"><td>${doneBox(a, f)}</td><td>${qBox(a, f)}</td><td style="width:104px">${f.th ? `<img class="th big" src="${f.th}" alt="">` : thumbImg(f)}</td><td>${esc(f.n)}</td><td class="n"><b>${f.bl}</b></td><td>${esc(a.name)}</td><td>${fmtDay(f.t)}</td><td class="n">${fmtBytes(f.s)}</td><td><a href="${gpSearch(a, f)}" target="_blank" rel="noopener">find</a></td></tr>`).join("")}</tbody></table></div>${hits.length > 150 ? `<p class="mute">Showing the 150 blurriest of ${num(hits.length)}.</p>` : ""}</div>`;
   } else if (cuMode === "big") {
     const all = []; A.forEach(a => a.files.forEach(f => all.push({ a, f }))); all.sort((x, y) => y.f.s - x.f.s);
     const top = all.slice(0, 100), tot = top.reduce((s, x) => s + x.f.s, 0);
@@ -71,7 +82,8 @@ function rCleanup() {
       ${list.length ? `<p class="mute">${num(done)} of ${num(list.length)} marked done</p><div style="overflow:auto"><table><thead><tr><th></th><th></th><th>File</th><th>Why</th><th>Account</th><th>Date</th><th class="n">Size</th><th></th></tr></thead><tbody>${list.slice(0, 300).map(({ a, f, r }) => `<tr class="${isDone(a, f) ? "doneRow" : ""}"><td>${doneBox(a, f)}</td><td style="width:56px">${thumbImg(f)}</td><td>${esc(f.n)}</td><td><span class="tag">${r}</span></td><td>${esc(a.name)}</td><td>${fmtDay(f.t)}</td><td class="n">${fmtBytes(f.s)}</td><td><a href="${gpSearch(a, f)}" target="_blank" rel="noopener">find</a></td></tr>`).join("")}</tbody></table></div>${list.length > 300 ? `<p class="mute">Showing the 300 largest of ${num(list.length)}.</p>` : ""}` : ""}</div>`;
   }
   el.innerHTML = h;
-  el.querySelectorAll(".seg button").forEach(b => b.onclick = () => { cuMode = b.dataset.m; rCleanup(); }); wireDone(el, rCleanup);
+  el.querySelectorAll(".seg button").forEach(b => b.onclick = () => { cuMode = b.dataset.m; rCleanup(); }); wireDone(el, rCleanup); wireQueue(el);
+  const sl = $("#blT"); if (sl) { sl.oninput = () => { $("#blV").textContent = sl.value; }; sl.onchange = () => { state.opts.blurT = +sl.value; save(); rCleanup(); }; }
 }
 
 /* ---------- Year plan: which years belong in which account ---------- */
