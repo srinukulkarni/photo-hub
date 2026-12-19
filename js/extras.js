@@ -22,11 +22,11 @@ let sq = { q: "", acc: "", year: "", type: "", lim: 100 };
 function rSearch() {
   const el = $("#view"), A = state.accounts;
   if (!A.some(a => a.files.length)) { el.innerHTML = emptyState("Scan an account to search across all your photos."); return; }
-  const years = [...new Set(A.flatMap(a => a.files.map(f => f.y)))].sort((a, b) => b - a);
+  const years = [...new Set(A.flatMap(a => a.files.map(f => f.y)))].sort((a, b) => (b || -1) - (a || -1));
   el.innerHTML = `<div class="card"><div class="row">
     <input type="text" id="sQ" placeholder="Search file name or album – e.g. Diwali, goa, IMG_2034" size="46" value="${esc(sq.q)}">
     <select id="sA">${accOptions(sq.acc, true)}</select>
-    <select id="sY"><option value="">All years</option>${years.map(y => `<option ${String(y) === String(sq.year) ? "selected" : ""}>${y}</option>`).join("")}</select>
+    <select id="sY"><option value="">All years</option>${years.map(y => `<option value="${y}" ${String(y) === String(sq.year) ? "selected" : ""}>${y || "Undated"}</option>`).join("")}</select>
     <select id="sT"><option value="">Photos & videos</option><option value="p" ${sq.type === "p" ? "selected" : ""}>Photos</option><option value="v" ${sq.type === "v" ? "selected" : ""}>Videos</option></select></div>
     <div id="sRes" style="margin-top:12px"></div></div>`;
   const run = () => { sq.q = $("#sQ").value; sq.acc = $("#sA").value; sq.year = $("#sY").value; sq.type = $("#sT").value; sq.lim = 100; searchRun(); };
@@ -102,7 +102,8 @@ function planCompute() {
   for (const s of slots) { const seen = new Set(); for (const f of uniqFiles(s.a)) { if (f.h.startsWith("err-")) continue; const t = assign.get(hYear.get(f.h)); if (!t) continue; if (t !== s || seen.has(f.h)) { s.out.push(f); s.outB += f.s; } else seen.add(f.h); } s.years.sort((a, b) => a - b); }
   return { slots, byYear, unplaced, assign };
 }
-const yearRanges = ys => { const o = []; let s = ys[0], p = s; for (const y of ys.slice(1).concat([null])) { if (y === p + 1) { p = y; continue; } o.push(s === p ? "" + s : s + "–" + p); s = y; p = y; } return o.join(", ") || "–"; };
+const yearRanges = ys0 => { const und = ys0.includes(0), ys = ys0.filter(Boolean).sort((a, b) => a - b); if (!ys.length) return und ? "Undated" : "–"; return yrng(ys) + (und ? ", Undated" : ""); };
+const yrng = ys => { const o = []; let s = ys[0], p = s; for (const y of ys.slice(1).concat([null])) { if (y === p + 1) { p = y; continue; } o.push(s === p ? "" + s : s + "–" + p); s = y; p = y; } return o.join(", ") || "–"; };
 function rPlan() {
   const el = $("#view"), A = state.accounts;
   if (!A.some(a => a.files.length)) { el.innerHTML = emptyState("Scan your accounts to plan which years go where."); return; }
@@ -124,7 +125,7 @@ function rPlan() {
   const cu = $("#pCur"); if (cu) cu.onchange = () => { state.currency = cu.value.trim(); save(); rPlan(); };
   $("#pBig").onchange = e => { planBig = e.target.checked; rPlan(); };
   const used = new Set(), items = [];
-  P.slots.forEach(s => s.incoming.sort((a, b) => a.f.t - b.f.t).forEach(e => { const dir = `${cleanName(s.a.name)}/${e.f.y}/${cleanName(e.f.o || "Unsorted")}`; let name = e.f.n, n = 1; while (used.has(dir + "/" + name)) { const dot = e.f.n.lastIndexOf("."); name = dot > 0 ? e.f.n.slice(0, dot) + "_" + (++n) + e.f.n.slice(dot) : e.f.n + "_" + (++n); } used.add(dir + "/" + name); items.push({ account: e.acc.name, src: e.f.p, dest: dir + "/" + name, bytes: e.f.s, target: s.a.name, year: e.f.y, occasion: e.f.o }); }));
+  P.slots.forEach(s => s.incoming.sort((a, b) => a.f.t - b.f.t).forEach(e => { const dir = `${cleanName(s.a.name)}/${e.f.y || "Undated"}/${cleanName(e.f.o || "Unsorted")}`; let name = e.f.n, n = 1; while (used.has(dir + "/" + name)) { const dot = e.f.n.lastIndexOf("."); name = dot > 0 ? e.f.n.slice(0, dot) + "_" + (++n) + e.f.n.slice(dot) : e.f.n + "_" + (++n); } used.add(dir + "/" + name); items.push({ account: e.acc.name, src: e.f.p, dest: dir + "/" + name, bytes: e.f.s, target: s.a.name, year: e.f.y, occasion: e.f.o }); }));
   $("#pScript").onclick = () => dl("consolidate.py", pyScript(items), "text/x-python");
   $("#pCsv").onclick = () => dl("year-plan.csv", csv([["from_account", "source_path", "upload_to_account", "destination", "bytes", "year", "occasion"], ...items.map(p => [p.account, p.src, p.target, p.dest, p.bytes, p.year, p.occasion])]));
   $("#pDel").onclick = () => dl("year-plan-delete.csv", csv([["account", "file", "album", "year", "bytes", "reason"], ...P.slots.flatMap(s => s.out.map(f => [s.a.name, f.n, f.o, f.y, f.s, "belongs in another account or is an extra copy"]))]));
@@ -135,8 +136,9 @@ let hmAcc = "";
 function drawHeat() {
   const box = $("#heatBox"); if (!box) return;
   const A = state.accounts.filter(a => a.files.length && (!hmAcc || a.id === hmAcc)), cnt = new Map(); let max = 0, minY = 9999, maxY = 0;
-  A.forEach(a => uniqFiles(a).forEach(f => { const d = new Date(f.t), k = d.getFullYear() * 12 + d.getMonth(); cnt.set(k, (cnt.get(k) || 0) + 1); minY = Math.min(minY, d.getFullYear()); maxY = Math.max(maxY, d.getFullYear()); }));
+  A.forEach(a => uniqFiles(a).forEach(f => { if (!f.y) return; const d = new Date(f.t), k = d.getFullYear() * 12 + d.getMonth(); cnt.set(k, (cnt.get(k) || 0) + 1); minY = Math.min(minY, d.getFullYear()); maxY = Math.max(maxY, d.getFullYear()); }));
   cnt.forEach(v => { if (v > max) max = v; });
+  if (!maxY) { box.innerHTML = ""; return; }
   const now = new Date(), nowK = now.getFullYear() * 12 + now.getMonth(); let empty = 0, cells = "";
   for (let y = maxY; y >= minY; y--) { cells += `<div class="hy">${y}</div>`; for (let m = 0; m < 12; m++) { const k = y * 12 + m, c = cnt.get(k) || 0, future = k > nowK;
     if (!c && !future) empty++;
@@ -210,9 +212,9 @@ function rMemories() {
   const el = $("#view"), A = state.accounts.filter(a => a.files.length);
   if (!A.length) { el.innerHTML = emptyState("Scan an account to see your memories."); return; }
   const all = []; A.forEach(a => uniqFiles(a).forEach(f => all.push({ a, f })));
-  const years = [...new Set(all.map(x => x.f.y))].sort((a, b) => b - a); if (!memYear || !years.includes(+memYear)) memYear = years[0];
+  const years = [...new Set(all.map(x => x.f.y))].filter(Boolean).sort((a, b) => b - a); if (!memYear || !years.includes(+memYear)) memYear = years[0];
   const now = new Date(), doy = d => Math.floor((new Date(2001, d.getMonth(), d.getDate()) - new Date(2001, 0, 1)) / 864e5), t0 = doy(now);
-  const byYear = new Map(); all.forEach(x => { const d = new Date(x.f.t), diff = Math.min(Math.abs(doy(d) - t0), 365 - Math.abs(doy(d) - t0)); if (diff <= memWin && d.getFullYear() !== now.getFullYear()) { let l = byYear.get(d.getFullYear()); if (!l) byYear.set(d.getFullYear(), l = []); l.push(x); } });
+  const byYear = new Map(); all.forEach(x => { const d = new Date(x.f.t), diff = Math.min(Math.abs(doy(d) - t0), 365 - Math.abs(doy(d) - t0)); if (x.f.y && diff <= memWin && d.getFullYear() !== now.getFullYear()) { let l = byYear.get(d.getFullYear()); if (!l) byYear.set(d.getFullYear(), l = []); l.push(x); } });
   const tile = x => `<figure>${x.f.th ? `<img src="${x.f.th}" alt="" loading="lazy" title="${esc(x.f.n)} · ${esc(x.a.name)}">` : `<div class="ph">${x.f.k === "v" ? "🎞" : "🖼"}</div>`}<figcaption>${fmtDay(x.f.t).slice(5)} · ${esc(x.f.n.slice(0, 16))}</figcaption></figure>`;
   let h = `<div class="card"><div class="row" style="justify-content:space-between"><div><h2>On this day – ${MONTHS[now.getMonth()]} ${now.getDate()}</h2><p class="sub" style="margin:0">Photos taken on this date in earlier years, across all accounts</p></div>
     <label>Window <select id="mW"><option value="0" ${memWin === 0 ? "selected" : ""}>exact day</option><option value="3" ${memWin === 3 ? "selected" : ""}>±3 days</option><option value="7" ${memWin === 7 ? "selected" : ""}>±7 days</option></select></label></div>

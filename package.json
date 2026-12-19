@@ -1,0 +1,8 @@
+{
+  "name": "photo-hub",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Local-first portal that indexes Google Takeout exports to find which family photos live in which Google account.",
+  "scripts": { "test": "node tests/e2e.js", "serve": "python3 -m http.server 8123" },
+  "devDependencies": { "playwright": "^1.48.0" }
+}

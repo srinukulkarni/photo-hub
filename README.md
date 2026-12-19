@@ -49,3 +49,10 @@ Since March 2025 the Google Photos API only exposes photos an app uploaded itsel
 - AI upscaling invents plausible detail and is slow on big photos; results are saved to your computer and uploaded as new photos.
 - Last sign-in and storage figures are manual entries.
 - Very large libraries may take a while to hash; use Cancel to stop a scan safely.
+
+
+## Version 1.0.0
+
+See [CHANGELOG.md](CHANGELOG.md), [docs/USER-GUIDE.md](docs/USER-GUIDE.md) and [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
+
+Tests: `pip install pillow && npm install && npx playwright install chromium && npm test`.

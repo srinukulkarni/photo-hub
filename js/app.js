@@ -16,21 +16,40 @@ const num = n => n.toLocaleString();
 const dirOf = p => { const i = p.lastIndexOf("/"); return i < 0 ? "" : p.slice(0, i); };
 const baseOf = p => p.slice(p.lastIndexOf("/") + 1);
 const color = i => COLORS[i % COLORS.length];
-function toast(msg) { const t = $("#toast"); t.textContent = msg; t.classList.add("show"); clearTimeout(toast._t); toast._t = setTimeout(() => t.classList.remove("show"), 3500); }
+function toast(msg) { const t = $("#toast"); t.setAttribute("role", "status"); t.setAttribute("aria-live", "polite"); t.textContent = msg; t.classList.add("show"); clearTimeout(toast._t); toast._t = setTimeout(() => t.classList.remove("show"), 3500); }
 
 /* ============ persistence (IndexedDB) ============ */
 const DB = {
   _db: null,
   open() { return this._db ||= new Promise((res, rej) => { const r = indexedDB.open("photohub", 1); r.onupgradeneeded = () => r.result.createObjectStore("kv"); r.onsuccess = () => res(r.result); r.onerror = () => rej(r.error); }); },
   async get(k) { const db = await this.open(); return new Promise((res, rej) => { const q = db.transaction("kv").objectStore("kv").get(k); q.onsuccess = () => res(q.result); q.onerror = () => rej(q.error); }); },
-  async set(k, v) { const db = await this.open(); return new Promise((res, rej) => { const t = db.transaction("kv", "readwrite"); t.objectStore("kv").put(v, k); t.oncomplete = res; t.onerror = () => rej(t.error); }); }
+  async set(k, v) { return this.setMany([[k, v]], []); },
+  async del(k) { return this.setMany([], [k]); },
+  async setMany(puts, dels) { const db = await this.open(); return new Promise((res, rej) => { const t = db.transaction("kv", "readwrite"), st = t.objectStore("kv"); puts.forEach(([k, v]) => st.put(v, k)); dels.forEach(k => st.delete(k)); t.oncomplete = res; t.onerror = () => rej(t.error); t.onabort = () => rej(t.error); }); }
 };
 let state = { accounts: [], people: {}, opts: { similar: true, faces: false, add: false, thumbs: true }, done: {}, routine: {}, upQueue: {} };
-let saveT;
-const save = () => { if (state.demo) return; clearTimeout(saveT); saveT = setTimeout(() => DB.set("state", state).catch(e => toast("Could not save: " + e)), 250); };
-const saveNow = () => { clearTimeout(saveT); return state.demo ? Promise.resolve() : DB.set("state", state); };
+let saveT; const _saved = { ids: new Set(), refs: new Map() };
+/* Saved per account: the small "meta" record plus one record per account's file list, rewritten only when that list changed. */
+async function persist() {
+  if (state.demo) return;
+  const { accounts, ...rest } = state, puts = [["meta", { ...rest, accounts: accounts.map(({ files, ...a }) => ({ ...a, nfiles: files.length })) }]], dels = [];
+  for (const a of accounts) if (_saved.refs.get(a.id) !== a.files) puts.push(["acc:" + a.id, a.files]);
+  for (const id of _saved.ids) if (!accounts.some(a => a.id === id)) dels.push("acc:" + id);
+  await DB.setMany(puts, dels); accounts.forEach(a => _saved.refs.set(a.id, a.files)); _saved.ids = new Set(accounts.map(a => a.id));
+}
+const save = () => { if (state.demo) return; clearTimeout(saveT); saveT = setTimeout(() => persist().catch(e => toast("Could not save: " + e)), 250); };
+const saveNow = () => { clearTimeout(saveT); return persist(); };
+async function loadState() {
+  const meta = await DB.get("meta");
+  if (meta) { for (const a of meta.accounts) { a.files = (await DB.get("acc:" + a.id)) || []; delete a.nfiles; _saved.refs.set(a.id, a.files); } _saved.ids = new Set(meta.accounts.map(a => a.id)); Object.assign(state, meta); return; }
+  const old = await DB.get("state");               // single-record format of earlier versions
+  if (old) { Object.assign(state, old); await persist(); await DB.del("state"); return; }
+  migrateV1();
+}
 async function init() {
-  try { const s = await DB.get("state"); if (s) state = Object.assign(state, s); else migrateV1(); } catch (e) { toast("Saved data unavailable: " + e); }
+  try { await loadState(); } catch (e) { toast("Saved data unavailable: " + e); }
+  if (navigator.storage && navigator.storage.persist) navigator.storage.persist().then(ok => { state.persisted = ok; }).catch(() => { });
+  state.accounts.forEach(a => applyDateTrust(a));
   state.opts ||= { similar: true, faces: false, add: false }; state.opts.thumbs ??= true; state.people ||= {}; state.done ||= {}; state.routine ||= {}; state.upQueue ||= {};
   buildNav(); go("overview");
 }
@@ -44,7 +63,8 @@ const _uq = new WeakMap(), _al = new WeakMap();
    those are the same library item, so counts, sizes and duplicates use one record per content hash. */
 function uniqFiles(a) {
   let u = _uq.get(a.files); if (u) return u;
-  const m = new Map(); for (const f of a.files) { const k = f.h.startsWith("err-") ? f.p : f.h, c = m.get(k); if (!c || (!c.o && f.o)) m.set(k, f); }
+  const names = new Set(a.files.map(f => f.p || f.n)); const isEd = f => /-edited(\.[^.]+)$/i.test(f.n) && names.has((f.p || f.n).replace(/-edited(\.[^.\/]+)$/i, "$1"));
+  const m = new Map(); for (const f of a.files) { if (isEd(f)) continue; const k = f.h.startsWith("err-") ? f.p : f.h, c = m.get(k); if (!c || (!c.o && f.o)) m.set(k, f); }
   u = [...m.values()]; _uq.set(a.files, u); return u;
 }
 function albumsOf(a, h) { let m = _al.get(a.files); if (!m) { m = new Map(); for (const f of a.files) if (f.o) { const l = m.get(f.h) || []; if (!l.includes(f.o)) l.push(f.o); m.set(f.h, l); } _al.set(a.files, m); } return m.get(h) || []; }
@@ -79,7 +99,7 @@ function similarGroups() {
 }
 function accStats(a) {
   const f = uniqFiles(a); let p = 0, v = 0, pb = 0, vb = 0, min = Infinity, max = -Infinity;
-  for (const x of f) { if (x.k === "v") { v++; vb += x.s; } else { p++; pb += x.s; } if (x.t < min) min = x.t; if (x.t > max) max = x.t; }
+  for (const x of f) { if (x.k === "v") { v++; vb += x.s; } else { p++; pb += x.s; } if (x.y && x.t < min) min = x.t; if (x.y && x.t > max) max = x.t; }
   return { p, v, pb, vb, bytes: pb + vb, min, max, n: f.length, copies: a.files.length - f.length };
 }
 function loginInfo(a) {
@@ -123,8 +143,8 @@ const TITLES = {
   data: ["Backup & data", "Back up, export or clear your saved data"]
 };
 function go(v, focus) {
-  view = v;
-  document.querySelectorAll("#nav button").forEach(b => b.classList.toggle("on", b.dataset.v === v));
+  view = v; if (/^(plan|duplicates|cleanup)$/.test(v) && state.accounts.length && !state.demo) { state.done = state.done || {}; if (!state.done.guideReview) { state.done.guideReview = true; save(); } }
+  document.querySelectorAll("#nav button").forEach(b => { b.classList.toggle("on", b.dataset.v === v); if (b.dataset.v === v) b.setAttribute("aria-current", "page"); else b.removeAttribute("aria-current"); });
   $("#vt").textContent = TITLES[v][0]; $("#vs").textContent = TITLES[v][1];
   const c = $("#accCnt"); if (c) c.textContent = state.accounts.length || "";
   render();
@@ -133,7 +153,11 @@ function go(v, focus) {
 }
 document.addEventListener("click", e => { const a = e.target.closest("[data-go]"); if (a) { e.preventDefault(); go(a.dataset.go, a.dataset.focus); } });
 const goLink = (v, focus, text) => `<a href="#" data-go="${v}"${focus ? ` data-focus="${focus}"` : ""}>${text}</a>`;
-function render() { const bn = $("#demoBar"); if (bn) bn.remove(); if (state.demo) { const d = document.createElement("div"); d.id = "demoBar"; d.className = "alert info"; d.style.margin = "0 28px"; d.innerHTML = '<span><b>Demo mode.</b> Everything below is made-up sample data. <a href="#" id="exitDemo">Exit demo</a> and add your own accounts.</span>'; $(".top").after(d); $("#exitDemo").onclick = e => { e.preventDefault(); exitDemo(); }; } ({ overview: rOverview, accounts: rAccounts, timeline: rTimeline, duplicates: rDuplicates, people: rPeople, consolidate: rConsolidate, data: rData, search: rSearch, cleanup: rCleanup, plan: rPlan, enhance: rEnhance, memories: rMemories })[view](); const c = $("#accCnt"); if (c) c.textContent = state.accounts.length || ""; }
+function render() { const bn = $("#demoBar"); if (bn) bn.remove(); if (state.demo) { const d = document.createElement("div"); d.id = "demoBar"; d.className = "alert info"; d.style.margin = "0 28px"; d.innerHTML = '<span><b>Demo mode.</b> Everything below is made-up sample data. <a href="#" id="exitDemo">Exit demo</a> and add your own accounts.</span>'; $(".top").after(d); $("#exitDemo").onclick = e => { e.preventDefault(); exitDemo(); }; } ({ overview: rOverview, accounts: rAccounts, timeline: rTimeline, duplicates: rDuplicates, people: rPeople, consolidate: rConsolidate, data: rData, search: rSearch, cleanup: rCleanup, plan: rPlan, enhance: rEnhance, memories: rMemories })[view](); const c = $("#accCnt"); if (c) c.textContent = state.accounts.length || ""; labelControls(); }
+function labelControls() { // give every unlabeled form control an accessible name
+  const names = { totalGB: "Total storage (GB)", usedGB: "Used storage (GB)", lastLogin: "Last sign-in date", planCost: "Plan cost" };
+  $("#view").querySelectorAll("input:not([type=hidden]),select,textarea").forEach(e => { if (e.getAttribute("aria-label") || e.closest("label") || (e.id && document.querySelector(`label[for="${e.id}"]`))) return; const row = e.closest("tr,.acc,.card"), h = row && row.querySelector("b,h2,h3"); const base = names[e.dataset.k] || e.placeholder || e.title || e.name || e.id || e.type; e.setAttribute("aria-label", base + (e.dataset.k && h ? " – " + h.textContent.trim().slice(0, 40) : "")); });
+}
 function demoState() {
   let seed = 7; const rnd = () => (seed = (seed * 1664525 + 1013904223) >>> 0) / 4294967296, ri = (a, b) => a + Math.floor(rnd() * (b - a + 1));
   const day = 864e5, now = Date.now(), ago = d => new Date(now - d * day).toISOString().slice(0, 10);
@@ -153,7 +177,19 @@ function demoState() {
   accounts.forEach((a, ai) => { const imgs = a.files.filter(f => f.ph); for (let i = 0; i < 60; i++) { const src = imgs[ri(0, imgs.length - 1)], c = { ...src, h: src.h + "-r" + i, s: Math.round(src.s * 0.35), ph: (BigInt("0x" + src.ph) ^ (1n << BigInt(ri(0, 63)))).toString(16).padStart(16, "0") }; a.files.push(c); } });
   return { accounts, people: {}, opts: { similar: true, faces: false, add: false, thumbs: true }, done: {}, routine: {}, lastBackup: now, demo: true };
 }
-const emptyState = (msg) => `<div class="card empty"><svg width="44" height="44" viewBox="0 0 24 24" fill="none" stroke="var(--mute)" stroke-width="1.5"><rect x="3" y="5" width="18" height="14" rx="3"/><circle cx="12" cy="12" r="3.2"/></svg><h3>Nothing here yet</h3><p>${msg}</p><div class="row" style="justify-content:center"><button class="btn" onclick="go('accounts')">Go to Accounts & scan</button>${state.accounts.length ? "" : '<button class="btn ghost" onclick="startDemo()">Explore with demo data</button>'}</div></div>`;
+const APP_VERSION = "1.0.0";
+function guideCard() {
+  if (state.guideOff) return "";
+  const A = state.accounts, steps = [
+    ["Add each Google account", A.length > 0, "accounts"],
+    ["Request a Takeout export for each (Google Photos only) at takeout.google.com", A.some(a => a.files.length), "accounts"],
+    ["Enter used / total storage and last sign-in per account", A.length > 0 && A.every(a => a.totalGB > 0 && a.usedGB > 0), "accounts"],
+    ["Scan the Takeout folder or .zip for each account", A.length > 0 && A.every(a => a.files.length), "accounts"],
+    ["Review duplicates, the year plan and cleanup", !!(state.done && state.done.guideReview), "plan"]];
+  const n = steps.filter(x => x[1]).length;
+  return `<div class="card"><div class="row" style="justify-content:space-between"><h2>Getting started · ${n}/${steps.length}</h2><button class="btn ghost" id="guideOff">Dismiss</button></div><ol class="guide">${steps.map(([t, ok, v]) => `<li class="${ok ? "ok" : ""}">${ok ? "✓ " : ""}${goLink(v, "", t)}</li>`).join("")}</ol></div>`;
+}
+const emptyState = (msg) => guideCard() + `<div class="card empty"><svg width="44" height="44" viewBox="0 0 24 24" fill="none" stroke="var(--mute)" stroke-width="1.5"><rect x="3" y="5" width="18" height="14" rx="3"/><circle cx="12" cy="12" r="3.2"/></svg><h3>Nothing here yet</h3><p>${msg}</p><div class="row" style="justify-content:center"><button class="btn" onclick="go('accounts')">Go to Accounts & scan</button>${state.accounts.length ? "" : '<button class="btn ghost" onclick="startDemo()">Explore with demo data</button>'}</div></div>`;
 function startDemo() { state = demoState(); _dc = null; go("overview"); toast("Demo mode – this is made-up data, nothing is saved."); }
 function exitDemo() { state = { accounts: [], people: {}, opts: { similar: true, faces: false, add: false, thumbs: true }, done: {}, routine: {} }; _dc = null; go("overview"); }
 
@@ -184,7 +220,7 @@ function rOverview() {
     if (A.some(a => a.files.length) && (!state.lastBackup || Date.now() - state.lastBackup > 30 * 864e5)) al.push(["warn", `No backup in the last 30 days. Your index lives only in this browser – ${goLink("data", "bSave", "save a backup")}.`]);
   }
   if (d.cross) al.push(["warn", `${num(d.cross)} ${d.cross === 1 ? "photo exists" : "photos exist"} in more than one account. Deleting extras frees ${fmtBytes(d.wasted)}.`]);
-  el.innerHTML = `
+  el.innerHTML = guideCard() + `
   <div class="grid kpis">
     <div class="kpi"><div class="l">Accounts</div><div class="v">${A.length}</div><div class="d">${A.filter(a => a.files.length).length} scanned</div></div>
     <div class="kpi"><div class="l">Photos</div><div class="v">${num(P)}</div><div class="d">${num(V)} videos</div></div>
@@ -220,6 +256,7 @@ function quotaBar(a, s, cls, pct) {
 function yearChart(A) {
   const cnt = new Map(); A.forEach((a, ai) => uniqFiles(a).forEach(f => { let r = cnt.get(f.y); if (!r) cnt.set(f.y, r = A.map(() => 0)); r[ai]++; }));
   if (!cnt.size) return '<p class="mute">Scan an account to see the chart.</p>';
+  const undated = (cnt.get(0) || []).reduce((s, x) => s + x, 0); cnt.delete(0); if (!cnt.size) return `<p class="mute">${undated ? num(undated) + " files have no reliable date." : "Scan an account to see the chart."}</p>`;
   const ys = [...cnt.keys()].sort((a, b) => a - b), full = []; for (let y = ys[0]; y <= ys[ys.length - 1]; y++) full.push(y);
   const W = 900, H = 240, L = 44, B = 26, T = 8, bw = (W - L) / full.length, max = Math.max(...[...cnt.values()].map(r => r.reduce((s, x) => s + x, 0)));
   const raw = Math.max(1, max) / 4, mag = Math.pow(10, Math.floor(Math.log10(raw))), step = [1, 2, 2.5, 5, 10].map(m => m * mag).find(v => v >= raw), top = step * 4;
@@ -227,7 +264,7 @@ function yearChart(A) {
   let bars = "";
   full.forEach((y, xi) => { const r = cnt.get(y) || A.map(() => 0); let yy = H - B; r.forEach((c, ai) => { const h = c / top * (H - B - T); if (h <= 0) return; yy -= h; bars += `<rect x="${L + xi * bw + bw * .15}" y="${yy}" width="${bw * .7}" height="${h}" rx="2" fill="${color(ai)}"><title>${y} · ${esc(A[ai].name)}: ${num(c)}</title></rect>`; });
     if (full.length < 26 || xi % 2 === 0) bars += `<text x="${L + xi * bw + bw / 2}" y="${H - 8}" text-anchor="middle">${y}</text>`; });
-  return `<svg class="chart" viewBox="0 0 ${W} ${H}" width="100%" role="img" aria-label="Files per year">${g}${bars}</svg><div class="legend">${A.map((a, i) => `<span><i style="background:${color(i)}"></i>${esc(a.name)}</span>`).join("")}</div>`;
+  return `<svg class="chart" viewBox="0 0 ${W} ${H}" width="100%" role="img" aria-label="Files per year">${g}${bars}</svg><div class="legend">${A.map((a, i) => `<span><i style="background:${color(i)}"></i>${esc(a.name)}</span>`).join("")}</div>${undated ? `<p class="mute" style="margin:8px 0 0">${num(undated)} files without a reliable date are not shown (${goLink("timeline", "", "see Undated")}).</p>` : ""}`;
 }
 
 /* ============ Accounts & scan ============ */
@@ -241,6 +278,7 @@ function rAccounts() {
   <div class="card"><h2>Scan options</h2>
     <div class="row" style="gap:22px">
       <label id="oSimL"><input type="checkbox" id="oSim" ${state.opts.similar ? "checked" : ""}> Find visually similar photos (slower)</label>
+      <label id="oTrustL"><input type="checkbox" id="oTrust" ${state.opts.trustMtime ? "checked" : ""}> Trust file modified dates when a photo has no date (off = such files are "Undated")</label>
       <label id="oFaceL"><input type="checkbox" id="oFace" ${state.opts.faces ? "checked" : ""}> Detect faces (for the People page; loads ~7 MB of bundled models, needs the hosted site)</label>
       <label><input type="checkbox" id="oThumb" ${state.opts.thumbs ? "checked" : ""}> Store small thumbnails (uses more browser storage)</label>
       <label><input type="checkbox" id="oAdd" ${state.opts.add ? "checked" : ""}> Add to existing index instead of replacing</label></div></div>
@@ -273,7 +311,7 @@ function rAccounts() {
    <li>Download the zip(s) when ready. You may keep them zipped or unzip them.</li>
    <li>Click <b>Scan folder</b> (unzipped) or <b>Scan .zip files</b> (select all parts at once) for that account.</li></ol></div>`;
   $("#addAcc").onclick = addAccount; $("#accName").onkeydown = e => { if (e.key === "Enter") addAccount(); };
-  $("#oSim").onchange = e => { state.opts.similar = e.target.checked; save(); }; $("#oFace").onchange = e => { state.opts.faces = e.target.checked; save(); }; $("#oThumb").onchange = e => { state.opts.thumbs = e.target.checked; save(); }; $("#oAdd").onchange = e => { state.opts.add = e.target.checked; save(); };
+  $("#oSim").onchange = e => { state.opts.similar = e.target.checked; save(); }; $("#oFace").onchange = e => { state.opts.faces = e.target.checked; save(); }; $("#oTrust").onchange = e => { state.opts.trustMtime = e.target.checked; state.accounts.forEach(applyDateTrust); _dc = null; save(); toast("Dates updated"); }; $("#oThumb").onchange = e => { state.opts.thumbs = e.target.checked; save(); }; $("#oAdd").onchange = e => { state.opts.add = e.target.checked; save(); };
   el.querySelectorAll("input[data-id]").forEach(i => i.onchange = () => { const a = A.find(x => x.id === i.dataset.id); a[i.dataset.k] = i.type === "number" ? Math.max(0, +i.value || 0) : i.value; if (i.dataset.k === "totalGB" || i.dataset.k === "usedGB") delete a.storageSrc; save(); });
   nineWire(); wireJob();
   el.querySelectorAll("[data-dir]").forEach(b => b.onclick = () => { pickFor = b.dataset.dir; $("#pickDir").click(); });
@@ -418,6 +456,8 @@ async function detectFaces(blob) {
 }
 
 /* ============ scanning ============ */
+const yearOf = (t, src) => (src === "mtime" && !state.opts.trustMtime) ? 0 : new Date(t).getFullYear();
+function applyDateTrust(a) { for (const f of a.files) { const y = yearOf(f.t, f.src); if (f.y !== y) f.y = y; } }
 function dateFromName(n) {
   const m = n.match(/(?:^|[^0-9])((?:19|20)\d{2})[-_.]?(0[1-9]|1[0-2])[-_.]?(0[1-9]|[12]\d|3[01])(?:[^0-9]|$)/);
   return m ? new Date(+m[1], +m[2] - 1, +m[3]).getTime() : null;
@@ -444,9 +484,20 @@ async function makePool() { // background threads for hashing / decoding; null =
   let id = 0, rr = 0;
   return { n, run(blob, img, thumb) { const w = ws[rr++ % n]; if (w.dead) return processBlob(blob, img, thumb); return new Promise((res, rej) => { const k = ++id; w.pend.set(k, { res, rej }); w.postMessage({ id: k, blob, img, thumb }); }).catch(() => processBlob(blob, img, thumb)); }, close() { ws.forEach(w => w.terminate()); } };
 }
+async function videoThumb(blob) { // one frame from the video, main thread only (workers have no <video>)
+  if (blob.size > 400e6) return "";
+  const url = URL.createObjectURL(blob), v = document.createElement("video"); v.muted = true; v.preload = "metadata"; v.src = url;
+  try {
+    await new Promise((res, rej) => { v.onloadeddata = res; v.onerror = rej; setTimeout(rej, 6000); });
+    if (isFinite(v.duration) && v.duration > 1) { v.currentTime = Math.min(1, v.duration / 3); await new Promise(r => { v.onseeked = r; setTimeout(r, 3000); }); }
+    const w = 96, h = Math.max(1, Math.round(w * (v.videoHeight || 54) / (v.videoWidth || 96))), c = document.createElement("canvas"); c.width = w; c.height = h;
+    c.getContext("2d").drawImage(v, 0, 0, w, h); return c.toDataURL("image/jpeg", .7);
+  } catch (e) { return ""; } finally { URL.revokeObjectURL(url); v.removeAttribute("src"); v.load(); }
+}
 function reusable(pv, e) { // can an earlier index record stand in for re-reading the file?
   if (!pv || !pv.m || pv.m !== e.mtime || (e.size && pv.s !== e.size) || pv.h.startsWith("err-")) return false;
   const img = DECODABLE.test(e.name) && pv.s < 40e6;
+  if (pv.k === "v" && state.opts.thumbs && !pv.vt) return false;
   if (img && (pv.bl === undefined || (state.opts.similar && !pv.ph) || (state.opts.thumbs && !pv.th))) return false;
   if (img && state.opts.faces && !pv.fs) return false;
   return true;
@@ -470,7 +521,7 @@ async function scan(accId, entries) {
         if (job.cancel) break;
         const e = media[next++], k1 = e.dir + "/" + e.name, k2 = e.dir + "/" + e.name.replace(/-edited(?=\.[^.]+$)/i, "");
         let t = ts.get(k1) ?? ts.get(k2), src = t ? "meta" : ""; if (!t) { t = dateFromName(e.name); src = t ? "name" : ""; } if (!t) { t = e.mtime; src = "mtime"; }
-        const base = { t, y: new Date(t).getFullYear(), o: occasionOf(e.dir), src, m: e.mtime, p: e.path };
+        const base = { t, y: yearOf(t, src), o: occasionOf(e.dir), src, m: e.mtime, p: e.path };
         try {
           const pv = prev.get(e.path);
           if (reusable(pv, e)) { out.push({ ...pv, ...base }); reused++; }
@@ -478,10 +529,11 @@ async function scan(accId, entries) {
             const blob = await e.blob(), img = DECODABLE.test(e.name) && blob.size < 40e6, r = await (pool ? pool.run(blob, img, state.opts.thumbs) : processBlob(blob, img, state.opts.thumbs));
             const f = { n: e.name, s: e.size || blob.size, ...base, h: r.h, ph: state.opts.similar && r.ph ? r.ph : "", k: VIDEO.test(e.name) ? "v" : "p" };
             if (r.th) f.th = r.th; if (r.bl != null) f.bl = r.bl;
+            if (f.k === "v" && state.opts.thumbs) { f.vt = 1; const th = await videoThumb(blob); if (th) f.th = th; }
             if (useFaces && !faceErr && img) try { const fc = await detectFaces(blob); f.fs = 1; if (fc.length) f.f = fc; } catch (x) { faceErr = true; toast("Face detection failed: " + x.message); }
             out.push(f);
           }
-        } catch (x) { out.push({ n: e.name, s: e.size || 0, ...base, t: e.mtime, y: new Date(e.mtime).getFullYear(), h: "err-" + e.path, ph: "", k: VIDEO.test(e.name) ? "v" : "p", src: "mtime" }); }
+        } catch (x) { out.push({ n: e.name, s: e.size || 0, ...base, t: e.mtime, y: yearOf(e.mtime, "mtime"), h: "err-" + e.path, ph: "", k: VIDEO.test(e.name) ? "v" : "p", src: "mtime" }); }
         done++; if (done % 10 === 0 || done === media.length) { jobUpdate(`${num(done)} / ${num(media.length)} files · ${num(reused)} unchanged (skipped)${job.threads ? " · " + job.threads + " background threads" : ""}`, done / media.length * 100); await sleep(0); }
       }
     };
@@ -505,15 +557,15 @@ let sel = null;
 function rTimeline() {
   const el = $("#view"), A = state.accounts.filter(a => a.files.length);
   if (!A.length) { el.innerHTML = emptyState("Scan an account to see which years and occasions it holds."); return; }
-  const years = [...new Set(A.flatMap(a => a.files.map(f => f.y)))].sort((a, b) => b - a);
+  const years = [...new Set(A.flatMap(a => a.files.map(f => f.y)))].sort((a, b) => (b || -1) - (a || -1));
   let h = `<div id="heatBox"></div><div class="card"><h2>Photos per year per account</h2><p class="sub">Click a count to see that account's occasions for the year.</p><div style="overflow:auto"><table><thead><tr><th>Year</th>${A.map(a => `<th class="n" style="white-space:nowrap">${esc(a.name.split("@")[0])}</th>`).join("")}<th>Top occasions</th></tr></thead><tbody>`;
   for (const y of years) {
     const occ = new Map(); for (const a of A) for (const f of a.files) if (f.y === y && f.o) { const e = occ.get(f.o) || {}; e[a.id] = (e[a.id] || 0) + 1; occ.set(f.o, e); }
-    h += `<tr><td><b>${y}</b></td>${A.map(a => { const c = uniqFiles(a).filter(f => f.y === y).length; return `<td class="n" ${c ? `data-y="${y}" data-a="${a.id}" style="cursor:pointer"` : ""}>${c ? num(c) : '<span class="mute">–</span>'}</td>`; }).join("")}<td style="min-width:340px">${(() => { const so = [...occ].sort((a, b) => Object.values(b[1]).reduce((s, x) => s + x, 0) - Object.values(a[1]).reduce((s, x) => s + x, 0)); return so.slice(0, 6).map(([o, e]) => `<span class="tag" title="${esc(A.filter(a => e[a.id]).map(a => a.name + ": " + e[a.id]).join("\n"))}">${esc(o)}</span>`).join("") + (so.length > 6 ? `<span class="mute"> +${so.length - 6} more</span>` : "") || '<span class="mute">no albums</span>'; })()}</td></tr>`;
+    h += `<tr><td><b>${y || "Undated"}</b></td>${A.map(a => { const c = uniqFiles(a).filter(f => f.y === y).length; return `<td class="n" ${c ? `data-y="${y}" data-a="${a.id}" style="cursor:pointer"` : ""}>${c ? num(c) : '<span class="mute">–</span>'}</td>`; }).join("")}<td style="min-width:340px">${(() => { const so = [...occ].sort((a, b) => Object.values(b[1]).reduce((s, x) => s + x, 0) - Object.values(a[1]).reduce((s, x) => s + x, 0)); return so.slice(0, 6).map(([o, e]) => `<span class="tag" title="${esc(A.filter(a => e[a.id]).map(a => a.name + ": " + e[a.id]).join("\n"))}">${esc(o)}</span>`).join("") + (so.length > 6 ? `<span class="mute"> +${so.length - 6} more</span>` : "") || '<span class="mute">no albums</span>'; })()}</td></tr>`;
   }
   h += `</tbody></table></div></div>`;
-  if (sel) { const a = A.find(x => x.id === sel.a); if (a) { const o = new Map(); a.files.filter(f => f.y === sel.y).forEach(f => o.set(f.o || "(no album)", (o.get(f.o || "(no album)") || 0) + 1)); h += `<div class="card"><h2>${sel.y} in ${esc(a.name)}</h2><table><tbody>${[...o].sort((x, y) => y[1] - x[1]).map(([n, c]) => `<tr><td>${esc(n)}</td><td class="n">${num(c)}</td></tr>`).join("")}</tbody></table></div>`; } }
-  el.innerHTML = h + `<p class="mute">Dates come from Takeout's JSON sidecars (date taken), else the file name, else the file modified time.</p>`;
+  if (sel) { const a = A.find(x => x.id === sel.a); if (a) { const o = new Map(); a.files.filter(f => f.y === sel.y).forEach(f => o.set(f.o || "(no album)", (o.get(f.o || "(no album)") || 0) + 1)); h += `<div class="card"><h2>${sel.y || "Undated files"} in ${esc(a.name)}</h2><table><tbody>${[...o].sort((x, y) => y[1] - x[1]).map(([n, c]) => `<tr><td>${esc(n)}</td><td class="n">${num(c)}</td></tr>`).join("")}</tbody></table></div>`; } }
+  el.innerHTML = h + `<p class="mute">Dates come from Takeout's JSON sidecars (date taken), else the file name. Files with neither are "Undated" (their modified time is not trusted) – ${goLink("accounts", "oTrustL", "trust file modified dates")} if your Takeout preserved them.</p>`;
   el.querySelectorAll("td[data-y]").forEach(td => td.onclick = () => { sel = { y: +td.dataset.y, a: td.dataset.a }; rTimeline(); });
   drawHeat();
 }
@@ -565,14 +617,14 @@ function rPeople() {
   const p = personSel && D.people.find(x => x.id === personSel);
   if (p) { rPerson(p); return; }
   el.innerHTML = `<div class="card"><h2>${num(D.people.length)} people from ${num(D.total)} faces</h2><p class="sub">Click a person to see their timeline. Name a person to label them – give two groups the same name to merge them (the same person at different ages is often split).</p>
-   <div class="people">${D.people.slice(0, 80).map(p => { const ys = p.faces.map(x => x.f.y); return `<div class="person" data-id="${esc(p.id)}" style="cursor:pointer"><img src="${p.faces[0].v.th}" alt=""><input type="text" placeholder="Name…" value="${esc(p.name)}" data-keys="${esc(p.keys.join("\n"))}"><div class="mute" style="font-size:12px;margin-top:4px">${num(p.faces.length)} photos · ${Math.min(...ys)}–${Math.max(...ys)}</div></div>`; }).join("")}</div></div>`;
+   <div class="people">${D.people.slice(0, 80).map(p => { const ys = p.faces.map(x => x.f.y).filter(Boolean); if (!ys.length) ys.push(0); return `<div class="person" data-id="${esc(p.id)}" style="cursor:pointer"><img src="${p.faces[0].v.th}" alt=""><input type="text" placeholder="Name…" value="${esc(p.name)}" data-keys="${esc(p.keys.join("\n"))}"><div class="mute" style="font-size:12px;margin-top:4px">${num(p.faces.length)} photos · ${Math.min(...ys)}–${Math.max(...ys)}</div></div>`; }).join("")}</div></div>`;
   el.querySelectorAll(".person").forEach(c => c.onclick = e => { if (e.target.tagName === "INPUT") return; personSel = c.dataset.id; rPeople(); scrollTo(0, 0); });
   el.querySelectorAll("input[data-keys]").forEach(i => { i.onclick = e => e.stopPropagation(); i.onchange = () => { i.dataset.keys.split("\n").forEach(k => { state.people[k] = i.value.trim(); }); save(); rPeople(); }; });
 }
 function rPerson(p) {
-  const el = $("#view"), ys = {}, al = {}, ac = {}, rep_ = {}; p.faces.forEach(x => { ys[x.f.y] = (ys[x.f.y] || 0) + 1; if (x.f.o) al[x.f.o] = (al[x.f.o] || 0) + 1; ac[x.a.name] = (ac[x.a.name] || 0) + 1; if (!rep_[x.f.y]) rep_[x.f.y] = x; });
-  const years = Object.keys(ys).map(Number).sort((a, b) => a - b), all = []; for (let y = years[0]; y <= years[years.length - 1]; y++) all.push(y);
-  const mx = Math.max(...Object.values(ys)), files = new Map(); p.faces.forEach(x => files.set(x.a.id + x.f.h, x)); const list = [...files.values()].sort((a, b) => a.f.t - b.f.t);
+  const el = $("#view"), ys = {}, al = {}, ac = {}, rep_ = {}; p.faces.forEach(x => { if (x.f.y) ys[x.f.y] = (ys[x.f.y] || 0) + 1; if (x.f.o) al[x.f.o] = (al[x.f.o] || 0) + 1; ac[x.a.name] = (ac[x.a.name] || 0) + 1; if (!rep_[x.f.y]) rep_[x.f.y] = x; });
+  const years = Object.keys(ys).map(Number).sort((a, b) => a - b), all = []; if (!years.length) years.push(new Date().getFullYear()); for (let y = years[0]; y <= years[years.length - 1]; y++) all.push(y);
+  const mx = Math.max(1, ...Object.values(ys)), files = new Map(); p.faces.forEach(x => files.set(x.a.id + x.f.h, x)); const list = [...files.values()].sort((a, b) => a.f.t - b.f.t);
   el.innerHTML = `<div class="row" style="margin-bottom:12px"><button class="btn ghost" id="pBack">← All people</button></div>
   <div class="card"><div class="row" style="gap:18px"><img src="${p.faces[0].v.th}" style="width:88px;height:88px;border-radius:50%;object-fit:cover" alt=""><div><h2 style="font-size:20px">${esc(p.name || "Unnamed person")}</h2><div class="mute">${num(files.size)} photos · first seen <b>${years[0]}</b> · last seen <b>${years[years.length - 1]}</b> · ${Object.keys(ac).length} account${Object.keys(ac).length > 1 ? "s" : ""}</div>
     <div class="row" style="margin-top:8px"><input type="text" id="pName" placeholder="Name this person…" value="${esc(p.name)}"><button class="btn sm" id="pSave">Save name</button></div></div></div></div>
@@ -595,7 +647,7 @@ function consolidationPlan(target) {
   const inTarget = new Set(state.accounts.find(a => a.id === target)?.files.map(f => f.h) || []);
   const move = items.filter(e => !inTarget.has(e.f.h)), used = new Set(), plan = [];
   for (const e of move.sort((a, b) => a.f.t - b.f.t)) {
-    const clean = s => String(s).replace(/[\\/:*?"<>|]/g, "_").trim(), dir = `${e.f.y}/${clean(e.f.o || "Unsorted")}`; let name = e.f.n, n = 1;
+    const clean = s => String(s).replace(/[\\/:*?"<>|]/g, "_").trim(), dir = `${e.f.y || "Undated"}/${clean(e.f.o || "Unsorted")}`; let name = e.f.n, n = 1;
     while (used.has(dir + "/" + name)) { const dot = e.f.n.lastIndexOf("."); name = dot > 0 ? e.f.n.slice(0, dot) + "_" + (++n) + e.f.n.slice(dot) : e.f.n + "_" + (++n); }
     used.add(dir + "/" + name); plan.push({ account: e.acc.name, src: e.f.p, dest: dir + "/" + name, bytes: e.f.s, year: e.f.y, occasion: e.f.o });
   }
@@ -658,10 +710,9 @@ const csv = rows => rows.map(r => r.map(v => `"${String(v ?? "").replace(/"/g, '
 function dl(name, text, type = "text/csv") { const a = document.createElement("a"); a.href = URL.createObjectURL(new Blob([text], { type })); a.download = name; a.click(); setTimeout(() => URL.revokeObjectURL(a.href), 2000); }
 function rData() {
   const el = $("#view"), n = state.accounts.reduce((s, a) => s + a.files.length, 0);
-  el.innerHTML = `<div class="card"><h2>Your data</h2><p class="sub">${num(n)} files indexed across ${state.accounts.length} accounts. The index (names, dates, sizes, hashes) lives in this browser only – photos are never copied.</p>
+  el.innerHTML = storageCard() + `<div class="card"><h2>Your data</h2><p class="sub">${num(n)} files indexed across ${state.accounts.length} accounts. The index (names, dates, sizes, hashes) lives in this browser only – photos are never copied.</p>
    <div class="row" style="margin-bottom:12px"><button class="btn" id="bSave">Save backup to a file…</button><button class="btn ghost" id="bAgain">Re-save to the same file</button><span class="mute">${state.lastBackup ? "Last backup " + new Date(state.lastBackup).toLocaleString() : "No backup yet"} · tip: choose a folder synced by Google Drive/Dropbox</span></div>
    <div class="row"><button class="btn ghost" id="eIdx">Index (CSV)</button><button class="btn ghost" id="eDup">Duplicates (CSV)</button><button class="btn ghost" id="eJson">Full backup (JSON)</button><label class="btn ghost">Restore backup<input type="file" id="iJson" accept=".json" hidden></label></div></div>
-   <div class="card"><h2>Reminders (calendar file)</h2><p class="sub">Download a calendar file and import it into Google Calendar, Apple Calendar or Outlook. It adds a repeating "sign in to keep this account active" reminder per account, a twice-yearly rescan and backup reminder, and your yearly routine.</p><button class="btn ghost" id="eIcs">Download reminders (.ics)</button></div>
    <div class="card"><h2>Reminders (calendar file)</h2><p class="sub">Download a calendar file and import it into Google Calendar, Apple Calendar or Outlook: a repeating "sign in to keep this account active" reminder per account, a twice-yearly rescan and backup reminder, and your yearly routine.</p><button class="btn ghost" id="eIcs">Download reminders (.ics)</button></div>
    <div class="card"><h2>Danger zone</h2><p class="sub">Removes every account and index from this browser.</p><button class="btn danger" id="eReset">Delete all saved data</button></div>`;
   $("#eIdx").onclick = () => dl("photo-index.csv", csv([["account", "file", "path", "type", "bytes", "taken", "year", "occasion", "hash", "similar_hash", "date_source"], ...state.accounts.flatMap(a => a.files.map(f => [a.name, f.n, f.p, f.k === "v" ? "video" : "photo", f.s, new Date(f.t).toISOString(), f.y, f.o, f.h, f.ph, f.src]))]));
@@ -669,8 +720,20 @@ function rData() {
   $("#eJson").onclick = () => { dl("photohub-backup.json", JSON.stringify(state), "application/json"); markBackup(); };
   $("#bSave").onclick = () => saveBackupFile(false).then(rData); $("#bAgain").onclick = () => saveBackupFile(true).then(rData);
   $("#iJson").onchange = async e => { try { const o = JSON.parse(await e.target.files[0].text()); if (!Array.isArray(o.accounts)) throw new Error("not a Photo Hub backup"); state = Object.assign(state, o); _dc = null; await saveNow(); toast("Backup restored"); render(); } catch (x) { toast("Restore failed: " + x.message); } };
-  $("#eIcs").onclick = downloadReminders;
+  $("#eIcs").onclick = downloadReminders; fillStorage();
   $("#eReset").onclick = async () => { if (confirm("Delete all accounts and indexes from this browser?")) { state = { accounts: [], people: {}, opts: state.opts, done: {}, routine: {} }; _dc = null; await saveNow(); render(); } };
 }
 
+document.addEventListener("click", e => { if (e.target.id === "guideOff") { state.guideOff = true; save(); render(); } });
+function storageCard() {
+  return `<div class="card"><h2>Browser storage</h2><p class="sub" id="stoInfo">Checking…</p></div>`;
+}
+function fillStorage() {
+  const el = $("#stoInfo"); if (!el) return;
+  const mb = b => (b / 1048576).toFixed(1) + " MB";
+  if (!navigator.storage || !navigator.storage.estimate) { el.textContent = "Storage details are not available in this browser."; return; }
+  Promise.all([navigator.storage.estimate(), navigator.storage.persisted ? navigator.storage.persisted() : false]).then(([e, p]) => {
+    el.innerHTML = `Using ${mb(e.usage || 0)} of about ${mb(e.quota || 0)} available. ${p ? "<b>Protected:</b> the browser will not clear this index automatically." : "Not marked as persistent – the browser may clear it if the device runs low on space. Use “Save backup to a file” to be safe."}`;
+  });
+}
 init();
