@@ -24,6 +24,13 @@ Since March 2025 the Google Photos API only exposes photos an app uploaded itsel
 | **People** *(experimental)* | Optional face grouping via face-api.js (models downloaded from a CDN once) |
 | **Consolidate** | Choose a target account; get what's missing, fit check against free space, a Python copy script building `Consolidated/Year/Occasion/`, plan CSV and "safe to delete" CSV |
 | **9Drive import** *(optional)* | Pull real total/used storage for each Google account from your self-hosted [9Drive](https://github.com/zenhosta/9drive): paste the JSON from `GET /connected-accounts`, or connect directly (needs CORS allowing this page's origin) |
+| **Search** | Find any file or album across all accounts, with thumbnails |
+| **Cleanup** | What-if free-space simulator, 100 largest files, screenshot/WhatsApp/tiny-image finder |
+| **Year plan** | Assigns whole years to accounts so each fits its free space; per-account upload folders, copy script and delete list |
+| **Deletion checklist** | Tick off duplicates/junk as you remove them in Google Photos, with a "find" link per file; progress is kept |
+| **Coverage heat-map** | Month-by-month grid that exposes gaps (missing accounts, failed exports) |
+| **Routine & reminders** | Yearly checklist, stale-scan and backup warnings, "what's new since last scan" |
+| **Backup** | Save/re-save the full index to a file you choose (e.g. a Google Drive/Dropbox folder); print the Overview as PDF |
 | **Export** | CSV index/duplicates, JSON backup & restore |
 
 ## Limits
