@@ -35,6 +35,12 @@ Since March 2025 the Google Photos API only exposes photos an app uploaded itsel
 | **People timeline** | Face grouping (bundled models); per person: first/last seen, photos per year, one face per year, occasions, photo list; same name merges groups |
 | **Upscale** | Fast resize+sharpen or AI (ESRGAN slim/medium, 2×/4×) on photos you pick; queue photos from Search/Blurry; download singly or as ZIP |
 | **Smart links** | Every "rescan / not scanned yet" message links to and highlights the exact control to fix it |
+| **Faster, background scans** | Unchanged files are skipped on rescan (path+size+date); hashing/decoding runs in background worker threads; pause, or stop and keep progress; progress pill follows you across pages |
+| **Album copies counted once** | Takeout's repeated album copies inside one account no longer inflate counts or "reclaimable" space |
+| **Savings** | Year plan shows which accounts could drop to a smaller tier or the free 15 GB, using prices you enter |
+| **Quota breakdown** | Per-account bar: photos / videos / other (Gmail, Drive, unscanned) |
+| **Reminders** | Download a .ics with sign-in, rescan and yearly-review reminders |
+| **Memories** | On this day (exact or ±N days) and a year-in-review with a sharpest-photo mosaic |
 | **Export** | CSV index/duplicates, JSON backup & restore |
 
 ## Limits

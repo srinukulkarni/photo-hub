@@ -123,3 +123,9 @@ a{color:var(--brand)}
 .barc .bar{width:26px;background:var(--brand);border-radius:5px 5px 0 0}
 .barc img{width:40px;height:40px;border-radius:50%;object-fit:cover}.barc .noface{width:40px;height:40px}
 .th.big{width:96px;height:auto;max-height:96px}
+
+.meter.seg{display:flex}.meter.seg i{height:100%;border-radius:0;flex:none}
+.meter.seg .sp{background:var(--brand)}.meter.seg .sv{background:#0ea5e9}.meter.seg .so{background:#cbd5e1}
+.mem{display:grid;grid-template-columns:repeat(auto-fill,minmax(110px,1fr));gap:8px}
+.mem figure{margin:0;font-size:11px;color:var(--ink2)}.mem img{width:100%;aspect-ratio:4/3;object-fit:cover;border-radius:8px;display:block;background:var(--bg)}
+.mem .ph{aspect-ratio:4/3;display:grid;place-items:center;background:var(--bg);border-radius:8px}
